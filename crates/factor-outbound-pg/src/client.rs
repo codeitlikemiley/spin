@@ -12,14 +12,20 @@ use spin_world::spin::postgres4_2_0::postgres::{
 };
 use tokio_postgres::config::SslMode;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{NoTls, Row};
+use tokio_postgres::{NoTls, Row, Statement};
 
 use crate::types::{convert_data_type, convert_entry, to_sql_parameter, to_sql_parameters};
 
-/// Max connections in a given address' connection pool
-const CONNECTION_POOL_SIZE: usize = 64;
+/// Default max connections in a given address' connection pool.
+const DEFAULT_CONNECTION_POOL_SIZE: usize = 64;
+const MAX_CONNECTION_POOL_SIZE: usize = 512;
+const CONNECTION_POOL_SIZE_ENV: &str = "SPIN_POSTGRES_CONNECTION_POOL_SIZE";
 /// Max addresses for which to keep pools in cache.
 const CONNECTION_POOL_CACHE_CAPACITY: u64 = 16;
+/// Per-connection prepared statements retained across clean pool recycling.
+const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 32;
+/// Large/ad-hoc statements bypass the cache to bound retained guest input.
+const MAX_CACHEABLE_STATEMENT_BYTES: usize = 16 * 1024;
 
 /// A factory object for Postgres clients. This abstracts
 /// details of client creation such as pooling.
@@ -125,15 +131,34 @@ fn create_connection_pool(
         deadpool_postgres::Manager::from_config(config, connector, mgr_config)
     };
 
-    // TODO: what is our max size heuristic?  Should this be passed in so that different
-    // hosts can manage it according to their needs?  Will a plain number suffice for
-    // sophisticated hosts anyway?
     let pool = deadpool_postgres::Pool::builder(mgr)
-        .max_size(CONNECTION_POOL_SIZE)
+        .max_size(connection_pool_size()?)
         .build()
         .context("building Postgres connection pool")?;
 
     Ok(pool)
+}
+
+fn connection_pool_size() -> Result<usize> {
+    match std::env::var(CONNECTION_POOL_SIZE_ENV) {
+        Ok(value) => parse_connection_pool_size(&value),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_CONNECTION_POOL_SIZE),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{CONNECTION_POOL_SIZE_ENV} is not valid UTF-8")
+        }
+    }
+}
+
+fn parse_connection_pool_size(value: &str) -> Result<usize> {
+    let size = value
+        .parse::<usize>()
+        .with_context(|| format!("{CONNECTION_POOL_SIZE_ENV} must be an integer"))?;
+    if !(1..=MAX_CONNECTION_POOL_SIZE).contains(&size) {
+        anyhow::bail!(
+            "{CONNECTION_POOL_SIZE_ENV} must be between 1 and {MAX_CONNECTION_POOL_SIZE}"
+        );
+    }
+    Ok(size)
 }
 
 #[async_trait]
@@ -230,10 +255,29 @@ impl Client for PooledTokioClient {
             .map(|b| b.as_ref() as &(dyn ToSql + Sync))
             .collect();
 
-        self.as_ref()
-            .execute(&statement, params_refs.as_slice())
-            .await
-            .map_err(query_failed)
+        let prepared = if cacheable_statement(&statement) {
+            Some(
+                self.prepare_cached_bounded(&statement)
+                    .await
+                    .map_err(query_failed)?,
+            )
+        } else {
+            None
+        };
+
+        match prepared.as_ref() {
+            Some(prepared) => {
+                self.as_ref()
+                    .execute(prepared, params_refs.as_slice())
+                    .await
+            }
+            None => {
+                self.as_ref()
+                    .execute(&statement, params_refs.as_slice())
+                    .await
+            }
+        }
+        .map_err(query_failed)
     }
 
     async fn query(
@@ -334,6 +378,23 @@ impl Client for PooledTokioClient {
 }
 
 impl PooledTokioClient {
+    async fn prepare_cached_bounded(
+        &self,
+        statement: &str,
+    ) -> Result<Statement, tokio_postgres::Error> {
+        let client = self.as_ref();
+        let prepared = client.prepare_cached(statement).await?;
+        if client.statement_cache.size() <= PREPARED_STATEMENT_CACHE_CAPACITY {
+            return Ok(prepared);
+        }
+
+        // `deadpool-postgres` intentionally preserves prepared statements
+        // across clean recycling. Clear only this physical connection when a
+        // guest exceeds the bounded cache, then retain the current statement.
+        client.statement_cache.clear();
+        client.prepare_cached(statement).await
+    }
+
     async fn query_stream(
         &self,
         statement: String,
@@ -349,12 +410,22 @@ impl PooledTokioClient {
 
         let params = to_sql_parameters(params)?;
 
-        let results = Box::pin(
+        let results = if cacheable_statement(&statement) {
+            let prepared = self
+                .prepare_cached_bounded(&statement)
+                .await
+                .map_err(query_failed)?;
+            self.as_ref()
+                .query_raw(&prepared, params)
+                .await
+                .map_err(query_failed)?
+        } else {
             self.as_ref()
                 .query_raw(&statement, params)
                 .await
-                .map_err(query_failed)?,
-        );
+                .map_err(query_failed)?
+        };
+        let results = Box::pin(results);
 
         let (cols_tx, cols_rx) = tokio::sync::oneshot::channel();
         let mut cols_tx_opt = Some(cols_tx);
@@ -376,6 +447,10 @@ impl PooledTokioClient {
 
         Ok((cols_rx, Box::pin(row_stm)))
     }
+}
+
+fn cacheable_statement(statement: &str) -> bool {
+    !statement.is_empty() && statement.len() <= MAX_CACHEABLE_STATEMENT_BYTES
 }
 
 fn infer_columns(row: &Row) -> Vec<Column> {
@@ -420,5 +495,29 @@ impl std::fmt::Debug for ArcError {
 impl std::fmt::Display for ArcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_statement_cache_admission_is_bounded() {
+        assert!(!cacheable_statement(""));
+        assert!(cacheable_statement(
+            &"x".repeat(MAX_CACHEABLE_STATEMENT_BYTES)
+        ));
+        assert!(!cacheable_statement(
+            &"x".repeat(MAX_CACHEABLE_STATEMENT_BYTES + 1)
+        ));
+    }
+
+    #[test]
+    fn connection_pool_size_is_validated() {
+        assert_eq!(parse_connection_pool_size("24").expect("valid size"), 24);
+        assert!(parse_connection_pool_size("0").is_err());
+        assert!(parse_connection_pool_size("513").is_err());
+        assert!(parse_connection_pool_size("many").is_err());
     }
 }
