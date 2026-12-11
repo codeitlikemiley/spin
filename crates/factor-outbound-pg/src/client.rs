@@ -241,8 +241,7 @@ impl Client for PooledTokioClient {
             Err(e) if is_cached_plan_changed_error(&e) => {
                 self.as_ref().statement_cache.remove(&statement, &[]);
                 let stmt = self
-                    .as_ref()
-                    .prepare_cached(&statement)
+                    .prepare_statement(&statement)
                     .await
                     .map_err(query_failed)?;
                 self.as_ref()
@@ -250,7 +249,12 @@ impl Client for PooledTokioClient {
                     .await
                     .map_err(query_failed)
             }
-            Err(e) => Err(query_failed(e)),
+            Err(e) => {
+                if e.code() == Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED) {
+                    self.as_ref().statement_cache.remove(&statement, &[]);
+                }
+                Err(query_failed(e))
+            }
         }
     }
 
@@ -350,15 +354,17 @@ impl Client for PooledTokioClient {
 const MAX_CACHED_STATEMENTS_PER_CONN: usize = 64;
 
 /// Returns `true` only when PostgreSQL rejects a cached statement plan before
-/// execution due to a schema change (`0A000: cached plan must not change result type`).
-/// Narrowing to this exact message avoids replaying non-idempotent statements or
-/// stored procedures that raise an unrelated `0A000` after committing work.
+/// execution due to a schema change (`0A000` from `RevalidateCachedQuery` /
+/// `"cached plan must not change result type"`). Checking `db_err.routine()`
+/// works regardless of PostgreSQL's `lc_messages` locale while avoiding replays
+/// of stored procedures that raise an unrelated `0A000` after committing work.
 fn is_cached_plan_changed_error(err: &tokio_postgres::Error) -> bool {
     err.as_db_error().is_some_and(|db_err| {
         *db_err.code() == tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED
-            && db_err
-                .message()
-                .contains("cached plan must not change result type")
+            && (db_err.routine() == Some("RevalidateCachedQuery")
+                || db_err
+                    .message()
+                    .contains("cached plan must not change result type"))
     })
 }
 
@@ -368,12 +374,15 @@ impl PooledTokioClient {
         statement: &str,
     ) -> Result<tokio_postgres::Statement, tokio_postgres::Error> {
         let client = self.as_ref();
-        if client.statement_cache.size() >= MAX_CACHED_STATEMENTS_PER_CONN {
+        let stmt = client.prepare_cached(statement).await?;
+        if client.statement_cache.size() > MAX_CACHED_STATEMENTS_PER_CONN {
             // Bound Spin + PostgreSQL session memory on dynamic SQL workloads;
             // dropping the cached `tokio_postgres::Statement`s closes them server-side.
+            // Checking after `prepare_cached` preserves 100% cache hits for workloads
+            // with up to `MAX_CACHED_STATEMENTS_PER_CONN` distinct statements.
             client.statement_cache.clear();
         }
-        client.prepare_cached(statement).await
+        Ok(stmt)
     }
 
     async fn query_stream(
@@ -410,8 +419,7 @@ impl PooledTokioClient {
             Err(e) if is_cached_plan_changed_error(&e) => {
                 self.as_ref().statement_cache.remove(&statement, &[]);
                 let stmt = self
-                    .as_ref()
-                    .prepare_cached(&statement)
+                    .prepare_statement(&statement)
                     .await
                     .map_err(query_failed)?;
                 let r = self
@@ -427,7 +435,12 @@ impl PooledTokioClient {
                     Box::pin(r),
                 )
             }
-            Err(e) => return Err(query_failed(e)),
+            Err(e) => {
+                if e.code() == Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED) {
+                    self.as_ref().statement_cache.remove(&statement, &[]);
+                }
+                return Err(query_failed(e));
+            }
         };
 
         let row_stm = results.map(move |row_res| {
