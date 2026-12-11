@@ -150,8 +150,10 @@ pub(crate) fn maybe_compress_http1_response(
             compressible = is_compressible_type(val);
         } else if name.eq_ignore_ascii_case(b"vary")
             && let Ok(s) = std::str::from_utf8(val)
-            && s.split(',')
-                .any(|p| p.trim().eq_ignore_ascii_case("accept-encoding"))
+            && s.split(',').any(|p| {
+                let t = p.trim();
+                t.eq_ignore_ascii_case("accept-encoding") || t == "*"
+            })
         {
             has_vary_accept_encoding = true;
         }
