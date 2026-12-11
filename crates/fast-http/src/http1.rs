@@ -32,7 +32,7 @@ pub(crate) enum DispatchOutcome {
     Streaming {
         status: u16,
         headers: Vec<(String, Vec<u8>)>,
-        rx: mpsc::UnboundedReceiver<Bytes>,
+        rx: mpsc::Receiver<Bytes>,
     },
 }
 
@@ -887,7 +887,7 @@ async fn write_streaming_http1<S: AsyncWrite + Unpin>(
     stream: &mut S,
     status: u16,
     headers: &[(String, Vec<u8>)],
-    mut rx: mpsc::UnboundedReceiver<Bytes>,
+    mut rx: mpsc::Receiver<Bytes>,
     wbuf: &mut Vec<u8>,
 ) -> Result<(), ()> {
     wbuf.clear();

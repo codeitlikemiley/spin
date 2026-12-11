@@ -117,7 +117,7 @@ enum P3Outcome {
     Streaming {
         status: u16,
         headers: HeaderMap,
-        rx: mpsc::UnboundedReceiver<Bytes>,
+        rx: mpsc::Receiver<Bytes>,
     },
 }
 
@@ -127,7 +127,7 @@ pub enum P3ExecResult {
     Streaming {
         status: u16,
         headers: Vec<(String, Vec<u8>)>,
-        rx: mpsc::UnboundedReceiver<Bytes>,
+        rx: mpsc::Receiver<Bytes>,
     },
 }
 
@@ -314,18 +314,33 @@ async fn handle_one_p3(
         };
     let (parts, mut resp_body) = http_resp.into_parts();
     if is_streaming_response(&parts.headers) {
-        let (chunk_tx, chunk_rx) = mpsc::unbounded_channel::<Bytes>();
-        let _ = reply.send(Ok(P3Outcome::Streaming {
-            status: parts.status.as_u16(),
-            headers: parts.headers,
-            rx: chunk_rx,
-        }));
-        while let Some(frame) = resp_body.frame().await {
+        // Bounded channel applies backpressure to slow SSE readers, and `closed()` wakes
+        // immediately if a subscriber disconnects while the stream is idle.
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(16);
+        if reply
+            .send(Ok(P3Outcome::Streaming {
+                status: parts.status.as_u16(),
+                headers: parts.headers,
+                rx: chunk_rx,
+            }))
+            .is_err()
+        {
+            return false;
+        }
+        loop {
+            let next_frame = tokio::select! {
+                biased;
+                _ = chunk_tx.closed() => break,
+                frame = resp_body.frame() => frame,
+            };
+            let Some(frame) = next_frame else {
+                break;
+            };
             match frame {
                 Ok(frame) => {
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()
-                        && chunk_tx.send(data).is_err()
+                        && chunk_tx.send(data).await.is_err()
                     {
                         break;
                     }
