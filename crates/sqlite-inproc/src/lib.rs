@@ -120,9 +120,12 @@ impl Drop for InProcConnection {
         let Some(conn) = self.connection.take() else {
             return;
         };
-        // Only recycle if no other clone holds the Arc and no transaction is open.
-        let can_recycle =
-            Arc::strong_count(&conn) == 1 && conn.lock().is_ok_and(|guard| guard.is_autocommit());
+        // Only recycle if no other clone holds the Arc, no transaction is open,
+        // and no writes mutated connection-level counters (changes / last_insert_rowid).
+        let can_recycle = Arc::strong_count(&conn) == 1
+            && conn.lock().is_ok_and(|guard| {
+                guard.is_autocommit() && guard.changes() == 0 && guard.last_insert_rowid() == 0
+            });
         if can_recycle {
             pool.put(conn);
         }
@@ -611,6 +614,32 @@ mod test {
             let _ = c.query("BEGIN", vec![], 1024).await.unwrap();
         }
         assert_eq!(pool.idle.lock().unwrap().len(), 0);
+
+        // Connections that wrote rows are evicted so new connections never observe
+        // stale changes() / last_insert_rowid() counters.
+        {
+            let c = InProcConnection::new_pooled(loc.clone(), false, pool.clone()).unwrap();
+            let _ = c
+                .query(
+                    "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, v TEXT)",
+                    vec![],
+                    1024,
+                )
+                .await
+                .unwrap();
+            let _ = c
+                .query("INSERT INTO t (v) VALUES ('a')", vec![], 1024)
+                .await
+                .unwrap();
+            assert_eq!(c.changes().await.unwrap(), 1);
+            assert!(c.last_insert_rowid().await.unwrap() > 0);
+        }
+        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+        {
+            let c = InProcConnection::new_pooled(loc.clone(), false, pool.clone()).unwrap();
+            assert_eq!(c.changes().await.unwrap(), 0);
+            assert_eq!(c.last_insert_rowid().await.unwrap(), 0);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
