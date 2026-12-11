@@ -204,7 +204,8 @@ impl<F: RuntimeFactors> HttpServer<F> {
             }),
             max_instance_reuse_count: Some(match reuse_config.max_instance_reuse_count {
                 crate::Range::Value(v) => v,
-                crate::Range::Bounds(_, hi) => hi,
+                // `Range::Bounds(lo, hi)` is half-open `[lo, hi)`, so the max inclusive count is `hi - 1`.
+                crate::Range::Bounds(lo, hi) => hi.saturating_sub(1).max(lo),
             }),
         })
     }
