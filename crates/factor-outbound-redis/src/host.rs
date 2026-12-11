@@ -94,18 +94,6 @@ impl InstanceState {
         Ok((conn, permit))
     }
 
-    async fn get_conn(
-        &mut self,
-        connection: Resource<v2::Connection>,
-    ) -> Result<&mut MultiplexedConnection, v2::Error> {
-        self.connections
-            .get_mut(connection.rep())
-            .map(|(conn, _addr, _permit)| conn)
-            .ok_or(v2::Error::Other(
-                "could not find connection for resource".into(),
-            ))
-    }
-
     fn get_conn_v2(
         &mut self,
         connection: Resource<v2::Connection>,
@@ -567,9 +555,14 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<(), v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
 
-        Ok(operations::publish(conn, channel, payload).await?)
+        Ok(evict_on_error(
+            operations::publish(&mut conn, channel, payload).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.get", skip(self, connection), err(level = Level::INFO),
@@ -581,9 +574,14 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<Option<Vec<u8>>, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
 
-        Ok(operations::get(conn, key).await?)
+        Ok(evict_on_error(
+            operations::get(&mut conn, key).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.set", skip(self, connection, value), err(level = Level::INFO),
@@ -596,8 +594,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<(), v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::set(conn, key, value).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::set(&mut conn, key, value).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.incr", skip(self, connection), err(level = Level::INFO),
@@ -609,8 +612,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<i64, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::incr(conn, key).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::incr(&mut conn, key).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.del", skip(self, connection), err(level = Level::INFO),
@@ -622,8 +630,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<u32, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::del(conn, keys).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::del(&mut conn, keys).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.sadd", skip(self, connection, values), err(level = Level::INFO),
@@ -636,8 +649,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<u32, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::sadd(conn, key, values).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::sadd(&mut conn, key, values).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.smembers", skip(self, connection), err(level = Level::INFO),
@@ -649,8 +667,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<Vec<String>, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::smembers(conn, key).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::smembers(&mut conn, key).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.srem", skip(self, connection, values), err(level = Level::INFO),
@@ -663,8 +686,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<u32, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::srem(conn, key, values).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::srem(&mut conn, key, values).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.execute", skip(self, connection, arguments), err(level = Level::INFO),
@@ -690,9 +718,13 @@ impl v2::HostConnection for crate::InstanceState {
         }
 
         let arguments = arguments.into_iter().map(to_v3_param);
-        Ok(operations::execute(&mut conn, command, arguments)
-            .await?
-            .into_v2())
+        Ok(evict_on_error(
+            operations::execute(&mut conn, command, arguments).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?
+        .into_v2())
     }
 
     async fn drop(&mut self, connection: Resource<v2::Connection>) -> anyhow::Result<()> {
