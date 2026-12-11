@@ -58,6 +58,8 @@ pub struct FastHttpServerConfig {
     pub tls_acceptor: Option<TlsAcceptor>,
     pub max_reuse_count: Option<usize>,
     pub request_timeout: Option<Duration>,
+    /// WASIp3-only per-request timeout (honors `--request-timeout` without affecting WASIp2/core).
+    pub wasip3_request_timeout: Option<Duration>,
     pub sqlite_app_state: Option<spin_factor_sqlite::AppState>,
     pub variables_app_state: Option<spin_factor_variables::AppState>,
     pub key_value_app_state: Option<spin_factor_key_value::AppState>,
@@ -118,9 +120,17 @@ impl FastHttpServer {
                     key_value = factor_flags.key_value,
                     "spin-fast-http: component eligible for blazingly-fast WASIp3 engine"
                 );
+                let mut p3_pool_cfg = pool_cfg;
+                p3_pool_cfg.request_timeout =
+                    match (cfg.request_timeout, cfg.wasip3_request_timeout) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
                 let compiled = compile_wasip3_with_factors(
                     &spec.wasm_bytes,
-                    pool_cfg,
+                    p3_pool_cfg,
                     FastFactorStates {
                         sqlite: cfg.sqlite_app_state.clone(),
                         variables: cfg.variables_app_state.clone(),
