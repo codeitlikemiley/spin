@@ -196,7 +196,12 @@ impl<F: RuntimeFactors> HttpServer<F> {
             component_trigger_configs,
             component_handler_types,
             output_format,
-            request_deadline: reuse_config.request_deadline,
+            request_deadline: reuse_config.request_deadline.or_else(|| {
+                reuse_config.request_timeout.map(|r| match r {
+                    crate::Range::Value(d) => d,
+                    crate::Range::Bounds(_, hi) => hi,
+                })
+            }),
             max_instance_reuse_count: Some(match reuse_config.max_instance_reuse_count {
                 crate::Range::Value(v) => v,
                 crate::Range::Bounds(_, hi) => hi,
