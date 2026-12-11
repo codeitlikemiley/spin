@@ -449,7 +449,10 @@ impl<F: RuntimeFactors> HttpServer<F> {
                             .is_some_and(|v| v.as_array().is_none_or(|arr| !arr.is_empty()))
                     });
             let outbound_hosts_unsupported = has_outbound_hosts
-                && (!is_wasip3 || !has_p3_networking || self.listen_addr.port() == 0);
+                && (!is_wasip3
+                    || !has_p3_networking
+                    || self.listen_addr.port() == 0
+                    || self.find_free_port);
             if app_comp.files().next().is_some()
                 || !app_comp.locked.dependencies.is_empty()
                 || !app_comp.locked.trigger_dependencies.is_empty()
@@ -510,7 +513,7 @@ impl<F: RuntimeFactors> HttpServer<F> {
             (None, "http", Scheme::HTTP)
         };
 
-        let outbound_http_self_origin = if self.listen_addr.port() != 0 {
+        let outbound_http_self_origin = if self.listen_addr.port() != 0 && !self.find_free_port {
             SelfRequestOrigin::create(scheme_val, &self.listen_addr.to_string()).ok()
         } else {
             None
