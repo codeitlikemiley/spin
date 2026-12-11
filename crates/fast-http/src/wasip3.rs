@@ -98,14 +98,24 @@ impl P3Host {
                 let allowed_hosts = allowed_hosts.clone();
                 let blocked_networks = blocked_networks.clone();
                 Box::pin(async move {
-                    spin_factor_outbound_networking::check_socket_addr_use(
-                        allowed_hosts,
-                        blocked_networks,
-                        addr,
-                        addr_use,
-                    )
-                    .await
-                    .is_ok()
+                    match addr_use {
+                        wasmtime_wasi::sockets::SocketAddrUse::TcpListen
+                        | wasmtime_wasi::sockets::SocketAddrUse::TcpAccept
+                        | wasmtime_wasi::sockets::SocketAddrUse::UdpReceive => false,
+                        wasmtime_wasi::sockets::SocketAddrUse::TcpBind
+                        | wasmtime_wasi::sockets::SocketAddrUse::TcpConnect
+                        | wasmtime_wasi::sockets::SocketAddrUse::UdpBind
+                        | wasmtime_wasi::sockets::SocketAddrUse::UdpSend => {
+                            spin_factor_outbound_networking::check_socket_addr_use(
+                                allowed_hosts,
+                                blocked_networks,
+                                addr,
+                                addr_use,
+                            )
+                            .await
+                            .is_ok()
+                        }
+                    }
                 })
             });
         }
