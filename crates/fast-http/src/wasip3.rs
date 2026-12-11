@@ -178,11 +178,15 @@ impl LocalSlot {
     }
 
     #[inline]
-    fn send_reply(&mut self, outcome: Result<P3Outcome>) {
+    fn send_reply(&mut self, outcome: Result<P3Outcome>) -> bool {
+        if self.closed {
+            return false;
+        }
         self.res = Some(outcome);
         if let Some(w) = self.caller_waker.take() {
             w.wake();
         }
+        true
     }
 }
 
@@ -203,6 +207,7 @@ impl Drop for P3Instance {
     fn drop(&mut self) {
         let mut s = self.slot.borrow_mut();
         s.closed = true;
+        s.res = None;
         if let Some(w) = s.actor_waker.take() {
             w.wake();
         }
@@ -415,11 +420,13 @@ async fn handle_one_p3(
         // Bounded channel applies backpressure to slow SSE readers, and `closed()` wakes
         // immediately if a subscriber disconnects while the stream is idle.
         let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(16);
-        slot.borrow_mut().send_reply(Ok(P3Outcome::Streaming {
+        if !slot.borrow_mut().send_reply(Ok(P3Outcome::Streaming {
             status: parts.status.as_u16(),
             headers: parts.headers,
             rx: chunk_rx,
-        }));
+        })) {
+            return false;
+        }
         loop {
             let next_frame = tokio::select! {
                 biased;
