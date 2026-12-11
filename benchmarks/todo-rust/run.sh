@@ -9,6 +9,8 @@ SERVER_CPUS="${SERVER_CPUS:-0-3}"
 LOAD_CPUS="${LOAD_CPUS:-4-7}"
 DURATION="${DURATION:-5s}"
 CONNS="${CONNS:-64}"
+LOG_DIR="$(mktemp -d)"
+trap 'rm -rf "$LOG_DIR"' EXIT
 
 if ! command -v oha >/dev/null 2>&1; then
   echo "error: 'oha' is required (cargo install oha)" >&2
@@ -51,7 +53,7 @@ echo "Server CPUs: $SERVER_CPUS | Load CPUs: $LOAD_CPUS | oha -z $DURATION -c $C
 echo ""
 
 # 1. Native Rust ntex
-WORKERS=4 run_pin "$SERVER_CPUS" "$DIR/todo-ntex/target/release/todo-ntex" 127.0.0.1:39300 >/tmp/bench_ntex.log 2>&1 &
+WORKERS=4 run_pin "$SERVER_CPUS" "$DIR/todo-ntex/target/release/todo-ntex" 127.0.0.1:39300 >"$LOG_DIR/bench_ntex.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 40); do curl -sf http://127.0.0.1:39300/ >/dev/null 2>&1 && break; sleep 0.2; done
 for p in "/" "/api/todos" "/assets/app.css" "/api/todos/db"; do
@@ -64,7 +66,7 @@ port=39310
 for mode in wasip2 wasip3; do
   manifest="$DIR/manifests/${mode}/spin.toml"
 
-  SPIN_DISABLE_FAST_HTTP=1 run_pin "$SERVER_CPUS" "$SPIN" up -f "$manifest" --sqlite "@${SEED}" --listen "127.0.0.1:${port}" >/tmp/bench_stock_${mode}.log 2>&1 &
+  SPIN_DISABLE_FAST_HTTP=1 run_pin "$SERVER_CPUS" "$SPIN" up -f "$manifest" --sqlite "@${SEED}" --listen "127.0.0.1:${port}" >"$LOG_DIR/bench_stock_${mode}.log" 2>&1 &
   PID=$!
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${port}/api/todos/db" >/dev/null 2>&1 && break; sleep 0.25; done
   for p in "/" "/api/todos" "/assets/app.css" "/api/todos/db"; do
@@ -73,7 +75,7 @@ for mode in wasip2 wasip3; do
   kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null || true
   port=$((port + 1))
 
-  run_pin "$SERVER_CPUS" "$SPIN" up -f "$manifest" --sqlite "@${SEED}" --listen "127.0.0.1:${port}" >/tmp/bench_fast_${mode}.log 2>&1 &
+  run_pin "$SERVER_CPUS" "$SPIN" up -f "$manifest" --sqlite "@${SEED}" --listen "127.0.0.1:${port}" >"$LOG_DIR/bench_fast_${mode}.log" 2>&1 &
   PID=$!
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${port}/api/todos/db" >/dev/null 2>&1 && break; sleep 0.25; done
   for p in "/" "/api/todos" "/assets/app.css" "/api/todos/db"; do
