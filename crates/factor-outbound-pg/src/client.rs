@@ -238,18 +238,10 @@ impl Client for PooledTokioClient {
 
         match self.as_ref().execute(&stmt, params_refs.as_slice()).await {
             Ok(n) => Ok(n),
-            Err(e) if is_cached_plan_changed_error(&e) => {
-                self.as_ref().statement_cache.remove(&statement, &[]);
-                let stmt = self
-                    .prepare_statement(&statement)
-                    .await
-                    .map_err(query_failed)?;
-                self.as_ref()
-                    .execute(&stmt, params_refs.as_slice())
-                    .await
-                    .map_err(query_failed)
-            }
             Err(e) => {
+                // Evict on 0A000 so a stale cached plan is never stuck, but do not
+                // replay `execute` (a stored procedure could have committed work
+                // before a nested statement failed with 0A000).
                 if e.code() == Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED) {
                     self.as_ref().statement_cache.remove(&statement, &[]);
                 }
