@@ -365,7 +365,7 @@ async fn execute_query_async(
     let query = query.to_owned();
 
     let (cols_tx, cols_rx) = tokio::sync::oneshot::channel();
-    let (rows_tx, rows_rx) = tokio::sync::mpsc::channel(64);
+    let (rows_tx, rows_rx) = tokio::sync::mpsc::channel(4);
     let (err_tx, err_rx) = tokio::sync::oneshot::channel();
 
     let the_work = move || {
