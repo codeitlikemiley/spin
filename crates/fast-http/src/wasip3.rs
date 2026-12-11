@@ -126,10 +126,22 @@ struct P3WorkItem {
 /// `Store::run_concurrent` loop for this WASIp3 instance.
 ///
 /// Dropping `P3Instance` closes `tx`, which cleanly terminates the actor task
-/// and returns its `Store` to Wasmtime's pooling allocator.
+/// and returns its `Store` to Wasmtime's pooling allocator. When an instance
+/// retires (reuse limit or error), `execute_wasip3` awaits `task` so the
+/// pooling slot is released before the caller can instantiate a replacement.
 pub struct P3Instance {
-    tx: mpsc::UnboundedSender<P3WorkItem>,
+    tx: Option<mpsc::UnboundedSender<P3WorkItem>>,
+    task: Option<tokio::task::JoinHandle<()>>,
     uses: usize,
+}
+
+impl P3Instance {
+    async fn retire(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.task.take() {
+            let _ = handle.await;
+        }
+    }
 }
 
 pub struct P3WorkerPool {
@@ -159,7 +171,7 @@ impl P3WorkerPool {
             .map_err(|e| anyhow!("wasip3 instantiate failed: {e:?}"))?;
         let (tx, mut rx) = mpsc::unbounded_channel::<P3WorkItem>();
 
-        tokio::task::spawn_local(async move {
+        let task = tokio::task::spawn_local(async move {
             // Re-enter `store.run_concurrent` every 256 requests so we amortize
             // `ConcurrentState` setup/teardown by 256x while still periodically
             // reclaiming any per-session async tables inside Wasmtime.
@@ -207,7 +219,11 @@ impl P3WorkerPool {
             }
         });
 
-        Ok(P3Instance { tx, uses: 0 })
+        Ok(P3Instance {
+            tx: Some(tx),
+            task: Some(task),
+            uses: 0,
+        })
     }
 
     #[inline]
@@ -493,19 +509,22 @@ pub async fn execute_wasip3(
     };
 
     let (reply_tx, reply_rx) = oneshot::channel();
-    if inst
-        .tx
-        .send(P3WorkItem {
-            method,
-            scheme,
-            authority,
-            path_and_query,
-            headers,
-            body,
-            reply: reply_tx,
-        })
-        .is_err()
-    {
+    let send_failed = match inst.tx.as_ref() {
+        Some(tx) => tx
+            .send(P3WorkItem {
+                method,
+                scheme,
+                authority,
+                path_and_query,
+                headers,
+                body,
+                reply: reply_tx,
+            })
+            .is_err(),
+        None => true,
+    };
+    if send_failed {
+        inst.retire().await;
         write_p3_error(out, 500, b"Internal Server Error");
         return (500, false);
     }
@@ -516,6 +535,9 @@ pub async fn execute_wasip3(
 
     match res {
         Ok(Ok((status, resp_headers, p3_body))) => {
+            if !reusable {
+                inst.retire().await;
+            }
             let body_bytes = p3_body.as_slice();
             push_status_line(out, status);
             for (name, value) in &resp_headers {
@@ -537,11 +559,13 @@ pub async fn execute_wasip3(
             (status, reusable)
         }
         Ok(Err(err)) => {
+            inst.retire().await;
             tracing::error!(?err, "spin-fast-http: wasip3 request error");
             write_p3_error(out, 500, b"Internal Server Error");
             (500, false)
         }
         Err(_) => {
+            inst.retire().await;
             tracing::error!("spin-fast-http: wasip3 actor exited unexpectedly");
             write_p3_error(out, 500, b"Internal Server Error");
             (500, false)
