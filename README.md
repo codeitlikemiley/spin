@@ -41,12 +41,13 @@ Every runtime serves byte-for-byte identical responses from the same `shared-tod
 
 ### Shared Leptos SSR & Laravel-WASI Full Apps (`GET /`)
 
-| App / Mode | Stock Spin | **Fast Spin** | Native Rust (`ntex` / `axum`) | vs Stock Spin | vs Native `ntex` |
-|---|---:|---:|---:|---:|---:|
-| **Leptos SSR — Mailbox v2** | 1.5k req/s | **50.2k req/s** *(51.9k peak)* | 27.0k / 27.1k req/s | **33.2x** | **1.86x faster** |
-| **Leptos SSR — Standard WASIp3** | 16.1k req/s | **29.4k req/s** *(32.2k peak)* | 27.0k / 27.1k req/s | **1.83x** | **1.09x faster** |
-| **Leptos SSR — Standard WASIp2** | 5.6k req/s | **26.8k req/s** *(27.3k peak)* | 27.0k / 27.1k req/s | **4.77x** | **0.99x (parity)** |
-| **Laravel-WASI Inertia SSR — WASIp3** *(8.5 KB)* | 9.6k req/s *(p99: 17.2ms)* | **18.7k req/s** *(p99: 7.7ms)* | — | **1.95x** | — |
+| App / Mode | Native Rust (`axum`) | Stock Spin | **Fast Spin** | vs Stock Spin |
+|---|---:|---:|---:|---:|
+| **Leptos SSR — Mailbox v2** | 27.1k req/s | 1.5k req/s | **50.2k req/s** *(51.9k peak)* | **33.2x** *(**1.85x Axum**)* |
+| **Leptos SSR — Standard WASIp3** | 27.1k req/s | 16.1k req/s | **29.4k req/s** *(32.2k peak)* | **1.83x** *(**1.08x Axum**)* |
+| **Leptos SSR — Standard WASIp2** | 27.1k req/s | 5.6k req/s | **26.8k req/s** *(27.3k peak)* | **4.77x** *(0.99x Axum)* |
+| **Laravel-WASI Inertia SSR — WASIp3** *(8.5 KB)* | 42.6k req/s | 9.6k req/s *(p99: 17.2ms)* | **18.7k req/s** *(p99: 7.7ms)* | **1.95x** |
+| **Laravel-WASI Inertia SSR — WASIp2** *(8.5 KB)* | 42.6k req/s | 1.42k req/s *(p50: 44.0ms)* | **1.41k req/s** *(fallback: `wasi:sockets`)* | 0.99x *(transparent fallback)* |
 
 ## Getting started
 
