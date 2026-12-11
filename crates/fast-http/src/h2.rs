@@ -1,6 +1,7 @@
 //! HTTP/2 (`h2` over TLS ALPN and cleartext `h2c` prior-knowledge) server running on the
 //! share-nothing per-core `LocalSet` alongside the direct HTTP/1.1 engine.
 
+use std::cell::Cell;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::Write as _;
@@ -8,6 +9,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
@@ -26,8 +28,47 @@ use crate::pool::RequestSlice;
 /// 24-byte HTTP/2 client connection preface (RFC 9113 §3.4).
 pub(crate) const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-/// Maximum HTTP/2 request body size (matches HTTP/1.1 `MAX_BODY_BYTES`).
+/// Maximum HTTP/2 request body size per stream and aggregate across all in-flight streams on one
+/// connection (matches HTTP/1.1 `MAX_BODY_BYTES`).
 const MAX_H2_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum idle wait for the next HTTP/2 request body frame before returning 408 Request Timeout.
+const H2_BODY_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// RAII guard tracking a single stream's bytes against the per-connection upload budget.
+struct ConnBodyBudgetGuard {
+    shared: Rc<Cell<usize>>,
+    reserved: usize,
+}
+
+impl ConnBodyBudgetGuard {
+    fn new(shared: Rc<Cell<usize>>) -> Self {
+        Self {
+            shared,
+            reserved: 0,
+        }
+    }
+
+    fn try_reserve(&mut self, len: usize) -> bool {
+        let cur = self.shared.get();
+        let Some(next) = cur.checked_add(len) else {
+            return false;
+        };
+        if next > MAX_H2_BODY_BYTES {
+            return false;
+        }
+        self.shared.set(next);
+        self.reserved += len;
+        true
+    }
+}
+
+impl Drop for ConnBodyBudgetGuard {
+    fn drop(&mut self) {
+        self.shared
+            .set(self.shared.get().saturating_sub(self.reserved));
+    }
+}
 
 /// Replays an already-buffered prefix (e.g. detected `h2c` preface) before reading from `inner`.
 pub(crate) struct PrefixedIo<S> {
@@ -98,7 +139,7 @@ where
 /// HTTP/2 response body supporting both zero-overhead buffered responses and incremental streaming.
 pub(crate) enum H2Body {
     Buffered(Option<Bytes>),
-    Streaming(mpsc::UnboundedReceiver<Bytes>),
+    Streaming(mpsc::Receiver<Bytes>),
 }
 
 impl Body for H2Body {
@@ -133,15 +174,19 @@ pub(crate) async fn serve_h2<S>(
     S: AsyncRead + AsyncWrite + Unpin + 'static,
 {
     let io = TokioIo::new(stream);
+    let conn_body_budget = Rc::new(Cell::new(0usize));
     let svc = service_fn(move |req: Request<Incoming>| {
         let state = Rc::clone(&state);
-        async move { Ok::<_, Infallible>(handle_h2_request(req, client_addr, is_tls, state).await) }
+        let budget = Rc::clone(&conn_body_budget);
+        async move {
+            Ok::<_, Infallible>(handle_h2_request(req, client_addr, is_tls, state, budget).await)
+        }
     });
 
     let mut builder = http2::Builder::new(LocalExec);
     builder
         .adaptive_window(true)
-        .max_concurrent_streams(256)
+        .max_concurrent_streams(64)
         .max_header_list_size(64 * 1024);
 
     if let Err(err) = builder.serve_connection(io, svc).await {
@@ -154,16 +199,32 @@ async fn handle_h2_request(
     client_addr: SocketAddr,
     is_tls: bool,
     state: Rc<WorkerState>,
+    conn_body_budget: Rc<Cell<usize>>,
 ) -> Response<H2Body> {
     let (parts, mut body) = req.into_parts();
 
-    // Collect request body with the same 16 MiB cap as HTTP/1.1.
+    // Collect request body with a shared per-connection 16 MiB cap and per-frame read timeout.
     let mut body_bytes = Vec::new();
-    while let Some(frame_res) = body.frame().await {
-        match frame_res {
+    let mut budget_guard = ConnBodyBudgetGuard::new(conn_body_budget);
+    loop {
+        let next_frame = match tokio::time::timeout(H2_BODY_FRAME_TIMEOUT, body.frame()).await {
+            Ok(Some(frame_res)) => frame_res,
+            Ok(None) => break,
+            Err(_) => {
+                return Response::builder()
+                    .status(StatusCode::REQUEST_TIMEOUT)
+                    .body(H2Body::Buffered(Some(Bytes::from_static(
+                        b"Request Timeout",
+                    ))))
+                    .unwrap();
+            }
+        };
+        match next_frame {
             Ok(frame) => {
                 if let Some(data) = frame.data_ref() {
-                    if body_bytes.len().saturating_add(data.len()) > MAX_H2_BODY_BYTES {
+                    if body_bytes.len().saturating_add(data.len()) > MAX_H2_BODY_BYTES
+                        || !budget_guard.try_reserve(data.len())
+                    {
                         return Response::builder()
                             .status(StatusCode::PAYLOAD_TOO_LARGE)
                             .body(H2Body::Buffered(Some(Bytes::from_static(
