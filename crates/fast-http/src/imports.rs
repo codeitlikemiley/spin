@@ -31,7 +31,7 @@ const STDIN: u32 = 11;
 const STDOUT: u32 = 12;
 const TABLE_BASE: u32 = 100;
 
-const ERROR_INTERNAL: u8 = 38;
+const ERROR_HTTP_REQUEST_DENIED: u8 = 15;
 
 /// Returns true for Spin-synthesized request headers that clients must not spoof.
 #[inline]
@@ -121,10 +121,12 @@ enum Resource {
         scheme: Option<String>,
         authority: Option<String>,
         path_with_query: Option<String>,
+        #[expect(dead_code)]
         headers: HeaderPairs,
         body: Vec<u8>,
     },
     RequestOptions,
+    #[expect(dead_code)]
     FutureIncomingResponse(Arc<PendingOutbound>),
     IncomingResponse {
         status: u16,
@@ -1389,66 +1391,12 @@ fn register_http_outgoing(linker: &mut Linker<Host>, m: &str) -> Result<()> {
          _opt_h: u32,
          ret: u32|
          -> Result<()> {
-            let Some(Resource::OutgoingRequest {
-                method,
-                scheme,
-                authority,
-                path_with_query,
-                headers,
-                body,
-            }) = c.data_mut().table.remove(req_h)
-            else {
-                mem_write_u8(&mut c, ret, 1)?;
-                mem_write_u8(&mut c, ret + 8, ERROR_INTERNAL)?;
-                return Ok(());
-            };
-            let scheme = scheme.unwrap_or_else(|| "https".into());
-            let authority = authority.unwrap_or_default();
-            let pq = path_with_query.unwrap_or_else(|| "/".into());
-            let url = format!("{scheme}://{authority}{pq}");
-
-            let client = c
-                .data_mut()
-                .outbound_client
-                .get_or_insert_with(reqwest::Client::new)
-                .clone();
-            let pending = Arc::new(PendingOutbound::default());
-            let pending_task = Arc::clone(&pending);
-
-            tokio::task::spawn_local(async move {
-                let res = async {
-                    let method = reqwest::Method::from_bytes(method.as_bytes())
-                        .map_err(|_| ERROR_INTERNAL)?;
-                    let mut rb = client.request(method, &url);
-                    for (k, v) in headers {
-                        rb = rb.header(k, v);
-                    }
-                    if !body.is_empty() {
-                        rb = rb.body(body);
-                    }
-                    let resp = rb.send().await.map_err(|_| ERROR_INTERNAL)?;
-                    let status = resp.status().as_u16();
-                    let resp_headers: HeaderPairs = resp
-                        .headers()
-                        .iter()
-                        .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
-                        .collect();
-                    let bytes = resp.bytes().await.map_err(|_| ERROR_INTERNAL)?;
-                    Ok((status, resp_headers, bytes))
-                }
-                .await;
-                if let Ok(mut g) = pending_task.outcome.lock() {
-                    *g = Some(res);
-                }
-                pending_task.notify.notify_waiters();
-            });
-
-            let fut_h = c
-                .data_mut()
-                .table
-                .insert(Resource::FutureIncomingResponse(pending));
-            mem_write_u8(&mut c, ret, 0)?;
-            mem_write_u32(&mut c, ret + 8, fut_h)
+            // Components with non-empty `allowed_outbound_hosts` fall back to Spin's
+            // FactorsExecutor; on the fast path no outbound hosts are permitted.
+            let _ = c.data_mut().table.remove(req_h);
+            mem_write_u8(&mut c, ret, 1)?;
+            mem_write_u8(&mut c, ret + 8, ERROR_HTTP_REQUEST_DENIED)?;
+            Ok(())
         },
     )?;
     Ok(())
