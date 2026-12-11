@@ -1034,16 +1034,18 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
                         headers,
                         body,
                     });
+                    // `error-code` has 8-byte alignment (u64 variants), so every wrapping
+                    // `option` / `result` aligns its payload to an 8-byte boundary.
                     mem_write_u8(&mut c, ret, 1)?; // Some
-                    mem_write_u8(&mut c, ret + 4, 0)?; // Ok (outer)
-                    mem_write_u8(&mut c, ret + 8, 0)?; // Ok (inner)
-                    mem_write_u32(&mut c, ret + 16, resp_h)
+                    mem_write_u8(&mut c, ret + 8, 0)?; // Ok (outer result)
+                    mem_write_u8(&mut c, ret + 16, 0)?; // Ok (inner result)
+                    mem_write_u32(&mut c, ret + 24, resp_h)
                 }
                 Some(Err(code)) => {
                     mem_write_u8(&mut c, ret, 1)?; // Some
-                    mem_write_u8(&mut c, ret + 4, 0)?; // Ok (outer)
-                    mem_write_u8(&mut c, ret + 8, 1)?; // Err (inner)
-                    mem_write_u8(&mut c, ret + 16, code)
+                    mem_write_u8(&mut c, ret + 8, 0)?; // Ok (outer result)
+                    mem_write_u8(&mut c, ret + 16, 1)?; // Err (inner result)
+                    mem_write_u8(&mut c, ret + 24, code)
                 }
             }
         },
