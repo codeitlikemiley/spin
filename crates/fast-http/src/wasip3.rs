@@ -88,6 +88,27 @@ impl P3Host {
                     vars.expression_resolver().clone(),
                 )
             });
+        if let Some(n) = &net {
+            let allow_tcp_udp = !n.allowed_hosts.is_empty();
+            builder.allow_tcp(allow_tcp_udp);
+            builder.allow_udp(allow_tcp_udp);
+            let allowed_hosts = n.allowed_hosts.clone();
+            let blocked_networks = n.blocked_networks.clone();
+            builder.socket_addr_check(move |addr, addr_use| {
+                let allowed_hosts = allowed_hosts.clone();
+                let blocked_networks = blocked_networks.clone();
+                Box::pin(async move {
+                    spin_factor_outbound_networking::check_socket_addr_use(
+                        allowed_hosts,
+                        blocked_networks,
+                        addr,
+                        addr_use,
+                    )
+                    .await
+                    .is_ok()
+                })
+            });
+        }
         let outbound_pg = net.as_ref().and_then(|n| {
             factors
                 .outbound_pg
