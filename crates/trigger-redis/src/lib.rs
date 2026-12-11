@@ -9,7 +9,41 @@ use spin_factors::RuntimeFactors;
 use spin_trigger::{App, Trigger, TriggerApp, cli::NoCliArgs};
 use spin_world::exports::fermyon::spin::inbound_redis as v1;
 use spin_world::exports::spin::redis::inbound_redis as v3;
+use tokio::{sync::Semaphore, task::JoinSet};
 use tracing::{Level, instrument};
+
+const MAX_CONCURRENCY_ENV: &str = "SPIN_REDIS_MAX_CONCURRENCY";
+const MIN_DEFAULT_CONCURRENCY: usize = 16;
+const MAX_DEFAULT_CONCURRENCY: usize = 64;
+
+fn default_max_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .saturating_mul(4)
+        .clamp(MIN_DEFAULT_CONCURRENCY, MAX_DEFAULT_CONCURRENCY)
+}
+
+fn parse_max_concurrency(val: Option<&str>) -> usize {
+    match val {
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                let fallback = default_max_concurrency();
+                tracing::warn!(
+                    "Ignoring invalid {MAX_CONCURRENCY_ENV}={raw:?}; using default {fallback}"
+                );
+                fallback
+            }
+        },
+        None => default_max_concurrency(),
+    }
+}
+
+fn max_concurrency() -> usize {
+    let env_val = std::env::var(MAX_CONCURRENCY_ENV).ok();
+    parse_max_concurrency(env_val.as_deref())
+}
 
 pub struct RedisTrigger;
 
@@ -124,6 +158,7 @@ struct Subscriber<F: RuntimeFactors> {
     client: Client,
     trigger_app: Arc<TriggerApp<RedisTrigger, F>>,
     channel_components: ChannelComponents,
+    handlers: HashMap<String, HandlerType>,
 }
 
 impl<F: RuntimeFactors> Subscriber<F> {
@@ -133,15 +168,28 @@ impl<F: RuntimeFactors> Subscriber<F> {
         channel_components: ChannelComponents,
     ) -> anyhow::Result<Self> {
         let client = Client::open(address)?;
+        let mut handlers = HashMap::new();
+        for components in channel_components.values() {
+            for component_id in components {
+                if !handlers.contains_key(component_id) {
+                    let pre = trigger_app.get_instance_pre(component_id)?;
+                    let handler_type = HandlerType::from_instance_pre(pre).with_context(|| {
+                        format!("failed to resolve Redis handler for component {component_id:?}")
+                    })?;
+                    handlers.insert(component_id.clone(), handler_type);
+                }
+            }
+        }
         Ok(Self {
             client,
             trigger_app,
             channel_components,
+            handlers,
         })
     }
 
     async fn run_listener(self) -> anyhow::Result<()> {
-        let server_addr = self.client.get_connection_info().addr();
+        let server_addr = self.client.get_connection_info().addr().to_string();
 
         tracing::info!("Connecting to Redis server at {server_addr}");
         let mut pubsub = self
@@ -161,12 +209,40 @@ impl<F: RuntimeFactors> Subscriber<F> {
             println!("\t{server_addr}/{channel}: [{}]", components.join(","));
         }
 
+        let concurrency = max_concurrency();
         let mut message_stream = pubsub.on_message();
-        while let Some(msg) = message_stream.next().await {
-            if let Err(err) = self.handle_message(msg).await {
-                tracing::error!("Error handling message from {server_addr}: {err}");
+
+        if concurrency == 1 {
+            while let Some(msg) = message_stream.next().await {
+                if let Err(err) = self.handle_message(msg).await {
+                    tracing::error!("Error handling message from {server_addr}: {err}");
+                }
             }
+            return Err(anyhow::anyhow!("disconnected from {server_addr}"));
         }
+
+        let subscriber = Arc::new(self);
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut in_flight = JoinSet::new();
+
+        while let Some(msg) = message_stream.next().await {
+            while in_flight.try_join_next().is_some() {}
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("concurrency semaphore is never closed");
+            let subscriber = Arc::clone(&subscriber);
+            let server_addr = server_addr.clone();
+            in_flight.spawn(async move {
+                let _permit = permit;
+                if let Err(err) = subscriber.handle_message(msg).await {
+                    tracing::error!("Error handling message from {server_addr}: {err}");
+                }
+            });
+        }
+
+        while in_flight.join_next().await.is_some() {}
         Err(anyhow::anyhow!("disconnected from {server_addr}"))
     }
 
@@ -205,15 +281,17 @@ impl<F: RuntimeFactors> Subscriber<F> {
             component_id = component_id.to_string()
         );
 
+        let handler_type = self.handlers.get(component_id).with_context(|| {
+            format!("no pre-resolved Redis handler for component {component_id:?}")
+        })?;
+
         let (instance, mut store) = self
             .trigger_app
             .prepare(component_id)?
             .instantiate(())
             .await?;
 
-        let pre = instance.instance_pre(&store);
-
-        match HandlerType::from_instance_pre(&pre)? {
+        match handler_type {
             HandlerType::V1(guest_indices) => {
                 let guest = guest_indices.load(&mut store, &instance)?;
 
@@ -267,5 +345,22 @@ impl HandlerType {
             1 => Ok(candidates.pop().unwrap()),
             _ => anyhow::bail!("component exports multiple Redis interfaces"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_concurrency_defaults_and_overrides() {
+        let default = default_max_concurrency();
+        assert!((MIN_DEFAULT_CONCURRENCY..=MAX_DEFAULT_CONCURRENCY).contains(&default));
+        assert_eq!(parse_max_concurrency(None), default);
+        assert_eq!(parse_max_concurrency(Some("1")), 1);
+        assert_eq!(parse_max_concurrency(Some(" 32 ")), 32);
+        assert_eq!(parse_max_concurrency(Some("0")), default);
+        assert_eq!(parse_max_concurrency(Some("-4")), default);
+        assert_eq!(parse_max_concurrency(Some("not-a-number")), default);
     }
 }
