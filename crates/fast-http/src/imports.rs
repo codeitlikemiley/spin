@@ -29,6 +29,7 @@ const STDERR: u32 = 9;
 pub const RESPONSE_OUTPARAM: u32 = 10;
 const STDIN: u32 = 11;
 const STDOUT: u32 = 12;
+const OUTGOING_REQ_BODY_STREAM: u32 = 13;
 const TABLE_BASE: u32 = 100;
 
 const ERROR_HTTP_REQUEST_DENIED: u8 = 15;
@@ -126,7 +127,6 @@ enum Resource {
         body: Vec<u8>,
     },
     RequestOptions,
-    #[expect(dead_code)]
     FutureIncomingResponse(Arc<PendingOutbound>),
     IncomingResponse {
         status: u16,
@@ -799,9 +799,14 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
     linker.func_wrap(
         m,
         "[method]outgoing-body.write",
-        |mut c: Caller<'_, Host>, _h: u32, ret: u32| -> Result<()> {
+        |mut c: Caller<'_, Host>, h: u32, ret: u32| -> Result<()> {
+            let stream_h = if h == RESPONSE_BODY {
+                RESPONSE_BODY_STREAM
+            } else {
+                OUTGOING_REQ_BODY_STREAM
+            };
             mem_write_u8(&mut c, ret, 0)?; // Ok
-            mem_write_u32(&mut c, ret + 4, RESPONSE_BODY_STREAM)
+            mem_write_u32(&mut c, ret + 4, stream_h)
         },
     )?;
 
@@ -809,8 +814,10 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
     linker.func_wrap(
         m,
         "[static]outgoing-body.finish",
-        |mut c: Caller<'_, Host>, _h: u32, _t_opt: u32, _t_h: u32, ret: u32| -> Result<()> {
-            c.data_mut().resp_finished = true;
+        |mut c: Caller<'_, Host>, h: u32, _t_opt: u32, _t_h: u32, ret: u32| -> Result<()> {
+            if h == RESPONSE_BODY {
+                c.data_mut().resp_finished = true;
+            }
             mem_write_u8(&mut c, ret, 0) // Ok
         },
     )?;
@@ -1393,10 +1400,19 @@ fn register_http_outgoing(linker: &mut Linker<Host>, m: &str) -> Result<()> {
          -> Result<()> {
             // Components with non-empty `allowed_outbound_hosts` fall back to Spin's
             // FactorsExecutor; on the fast path no outbound hosts are permitted.
+            // Return an already-resolved `future-incoming-response` containing
+            // `ErrorCode::HttpRequestDenied` to match Spin's `OutboundHttpFactor` behavior.
             let _ = c.data_mut().table.remove(req_h);
-            mem_write_u8(&mut c, ret, 1)?;
-            mem_write_u8(&mut c, ret + 8, ERROR_HTTP_REQUEST_DENIED)?;
-            Ok(())
+            let pending = Arc::new(PendingOutbound {
+                outcome: std::sync::Mutex::new(Some(Err(ERROR_HTTP_REQUEST_DENIED))),
+                notify: tokio::sync::Notify::new(),
+            });
+            let fut_h = c
+                .data_mut()
+                .table
+                .insert(Resource::FutureIncomingResponse(pending));
+            mem_write_u8(&mut c, ret, 0)?;
+            mem_write_u32(&mut c, ret + 8, fut_h)
         },
     )?;
     Ok(())
