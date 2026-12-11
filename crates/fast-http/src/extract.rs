@@ -110,6 +110,15 @@ pub fn analyze_wasm(raw: &[u8]) -> Result<Option<AnalyzedModule>> {
         };
         FastAbi::LeanMailbox { handle_export }
     } else if let Some(handle_export) = wasi_http_handle_export {
+        // Direct WASIp2 components importing `wasi:http/outgoing-handler` fall back
+        // to Spin's OutboundHttpFactor so outbound HTTP denial and response framing
+        // match upstream Spin conformance tests identically.
+        if import_modules
+            .iter()
+            .any(|m| strip_wasi_p2_version(m) == Some("wasi:http/outgoing-handler"))
+        {
+            return Ok(None);
+        }
         FastAbi::DirectWasiHttp { handle_export }
     } else {
         return Ok(None);
