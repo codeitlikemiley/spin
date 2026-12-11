@@ -440,6 +440,79 @@ pub(crate) fn add_to_linker(linker: &mut Linker<Host>) -> Result<()> {
         },
     )?;
 
+    // Legacy 6-arg CBC aliases kept for backward compatibility with earlier guests.
+    linker.func_wrap(
+        CRYPTO_MODULE,
+        "aes256_cbc_encrypt",
+        |mut cx: Caller<'_, Host>,
+         key_ptr: u32,
+         iv_ptr: u32,
+         pt_ptr: u32,
+         pt_len: u32,
+         out_ptr: u32,
+         out_cap: u32|
+         -> i32 {
+            let plen = addr(pt_len);
+            if plen > MAX_CRYPTO_INPUT {
+                return -1;
+            }
+            let Some(memory) = cx.data().memory else {
+                return -1;
+            };
+            let mem = memory.data_mut(&mut cx);
+            let (Some(key), Some(iv), Some(pt)) = (
+                read_bytes(mem, key_ptr, AES_256_KEY_LEN),
+                read_bytes(mem, iv_ptr, CBC_IV_LEN),
+                read_bytes(mem, pt_ptr, plen),
+            ) else {
+                return -1;
+            };
+            let Ok(ct) = aes_256_cbc_encrypt_bytes(key, iv, pt) else {
+                return -1;
+            };
+            if ct.len() > addr(out_cap) || !write_bytes(mem, out_ptr, &ct) {
+                return -1;
+            }
+            i32::try_from(ct.len()).unwrap_or(-1)
+        },
+    )?;
+
+    linker.func_wrap(
+        CRYPTO_MODULE,
+        "aes256_cbc_decrypt",
+        |mut cx: Caller<'_, Host>,
+         key_ptr: u32,
+         iv_ptr: u32,
+         ct_ptr: u32,
+         ct_len: u32,
+         out_ptr: u32,
+         out_cap: u32|
+         -> i32 {
+            let clen = addr(ct_len);
+            if clen > MAX_CRYPTO_INPUT {
+                return -1;
+            }
+            let Some(memory) = cx.data().memory else {
+                return -1;
+            };
+            let mem = memory.data_mut(&mut cx);
+            let (Some(key), Some(iv), Some(ct)) = (
+                read_bytes(mem, key_ptr, AES_256_KEY_LEN),
+                read_bytes(mem, iv_ptr, CBC_IV_LEN),
+                read_bytes(mem, ct_ptr, clen),
+            ) else {
+                return -1;
+            };
+            let Ok(pt) = aes_256_cbc_decrypt_bytes(key, iv, ct) else {
+                return -1;
+            };
+            if pt.len() > addr(out_cap) || !write_bytes(mem, out_ptr, &pt) {
+                return -1;
+            }
+            i32::try_from(pt.len()).unwrap_or(-1)
+        },
+    )?;
+
     Ok(())
 }
 
