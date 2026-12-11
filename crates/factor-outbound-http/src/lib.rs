@@ -230,6 +230,19 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Returns a clone of this `AppState` backed by a fresh `HttpClients`
+    /// connection pool (preserving `connection_pooling_enabled`, `tcp_nodelay`,
+    /// and the shared `ConnectionSemaphore`). Used by per-core `spin-fast-http`
+    /// workers to eliminate cross-core Hyper pool mutex contention.
+    pub fn with_worker_http_clients(&self) -> Self {
+        Self {
+            wasi_http_clients: wasi::HttpClients::new(self.connection_pooling_enabled),
+            connection_pooling_enabled: self.connection_pooling_enabled,
+            tcp_nodelay: self.tcp_nodelay,
+            semaphore: self.semaphore.clone(),
+        }
+    }
+
     /// Build a standalone Outbound HTTP [`InstanceState`] outside `FactorsExecutor`
     /// (used by `spin-fast-http` to preserve identical allowlist, blocked-networks,
     /// TLS, pooling, semaphore, and interceptor semantics).

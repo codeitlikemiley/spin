@@ -231,10 +231,28 @@ impl Client for PooledTokioClient {
             .map(|b| b.as_ref() as &(dyn ToSql + Sync))
             .collect();
 
-        self.as_ref()
-            .execute(&statement, params_refs.as_slice())
+        let stmt = self
+            .as_ref()
+            .prepare_cached(&statement)
             .await
-            .map_err(query_failed)
+            .map_err(query_failed)?;
+
+        match self.as_ref().execute(&stmt, params_refs.as_slice()).await {
+            Ok(n) => Ok(n),
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED) => {
+                self.as_ref().statement_cache.remove(&statement, &[]);
+                let stmt = self
+                    .as_ref()
+                    .prepare_cached(&statement)
+                    .await
+                    .map_err(query_failed)?;
+                self.as_ref()
+                    .execute(&stmt, params_refs.as_slice())
+                    .await
+                    .map_err(query_failed)
+            }
+            Err(e) => Err(query_failed(e)),
+        }
     }
 
     async fn query(
@@ -274,7 +292,7 @@ impl Client for PooledTokioClient {
 
         let (columns, mut rows) = self.query_stream(statement, params).await?;
 
-        let (rows_tx, rows_rx) = tokio::sync::mpsc::channel(4);
+        let (rows_tx, rows_rx) = tokio::sync::mpsc::channel(64);
         let (err_tx, err_rx) = tokio::sync::oneshot::channel();
 
         tokio::spawn(async move {
@@ -344,17 +362,44 @@ impl PooledTokioClient {
         let params = to_sql_parameters(params)?;
         let stmt = self
             .as_ref()
-            .prepare(&statement)
+            .prepare_cached(&statement)
             .await
             .map_err(query_failed)?;
-        let columns = stmt.columns().iter().map(infer_column).collect();
 
-        let results = Box::pin(
-            self.as_ref()
-                .query_raw(&stmt, params)
-                .await
-                .map_err(query_failed)?,
-        );
+        let (columns, results) = match self
+            .as_ref()
+            .query_raw(
+                &stmt,
+                params.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)),
+            )
+            .await
+        {
+            Ok(r) => (
+                stmt.columns().iter().map(infer_column).collect(),
+                Box::pin(r),
+            ),
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED) => {
+                self.as_ref().statement_cache.remove(&statement, &[]);
+                let stmt = self
+                    .as_ref()
+                    .prepare_cached(&statement)
+                    .await
+                    .map_err(query_failed)?;
+                let r = self
+                    .as_ref()
+                    .query_raw(
+                        &stmt,
+                        params.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)),
+                    )
+                    .await
+                    .map_err(query_failed)?;
+                (
+                    stmt.columns().iter().map(infer_column).collect(),
+                    Box::pin(r),
+                )
+            }
+            Err(e) => return Err(query_failed(e)),
+        };
 
         let row_stm = results.map(move |row_res| {
             let row_res = row_res.map_err(query_failed);
