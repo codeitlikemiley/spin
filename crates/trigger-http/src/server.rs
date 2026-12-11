@@ -389,8 +389,10 @@ impl<F: RuntimeFactors> HttpServer<F> {
             .app_state::<spin_factor_outbound_http::OutboundHttpFactor>()
             .ok()
             .cloned();
-        let has_p3_networking =
-            outbound_networking_app_state.is_some() && variables_app_state.is_some();
+        let has_p3_networking = outbound_networking_app_state
+            .as_ref()
+            .is_some_and(|net| !net.has_socket_connection_semaphore())
+            && variables_app_state.is_some();
 
         let mut fast_components = Vec::new();
         let mut static_responses = HashMap::new();

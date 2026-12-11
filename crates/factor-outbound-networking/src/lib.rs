@@ -248,6 +248,12 @@ impl AppState {
         self.app_id.clone()
     }
 
+    /// Returns `true` when raw WASI TCP/UDP sockets are subject to a configured
+    /// connection semaphore (per-socket or app-wide global quota).
+    pub fn has_socket_connection_semaphore(&self) -> bool {
+        self.socket_connection_semaphore.is_some() || self.global_connection_semaphore.is_some()
+    }
+
     /// Build standalone per-component networking state outside `FactorsExecutor`.
     pub fn build_component_networking_state(
         &self,
