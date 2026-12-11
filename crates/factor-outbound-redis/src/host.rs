@@ -106,6 +106,18 @@ impl InstanceState {
             ))
     }
 
+    fn get_conn_v2(
+        &mut self,
+        connection: Resource<v2::Connection>,
+    ) -> Result<(MultiplexedConnection, String), v2::Error> {
+        self.connections
+            .get(connection.rep())
+            .map(|(conn, addr, _permit)| (conn.clone(), addr.clone()))
+            .ok_or(v2::Error::Other(
+                "could not find connection for resource".into(),
+            ))
+    }
+
     fn get_conn_v3(
         &mut self,
         connection: Resource<v3::Connection>,
@@ -277,6 +289,29 @@ impl crate::RedisFactorData {
             ))
         })
     }
+}
+
+fn is_session_mutating_command(command: &str) -> bool {
+    matches!(
+        command.trim().to_ascii_uppercase().as_str(),
+        "SELECT"
+            | "AUTH"
+            | "HELLO"
+            | "CLIENT"
+            | "MULTI"
+            | "EXEC"
+            | "DISCARD"
+            | "WATCH"
+            | "UNWATCH"
+            | "SUBSCRIBE"
+            | "PSUBSCRIBE"
+            | "SSUBSCRIBE"
+            | "MONITOR"
+            | "RESET"
+            | "READONLY"
+            | "READWRITE"
+            | "QUIT"
+    )
 }
 
 fn evict_on_error<T>(
@@ -478,6 +513,9 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         arguments: Vec<v3::RedisParameter>,
     ) -> Result<Vec<v3::RedisResult>, v3::Error> {
         let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        if is_session_mutating_command(&command) {
+            cache.invalidate(&comp_id, &addr);
+        }
         evict_on_error(
             operations::execute(&mut conn, command, arguments).await,
             &comp_id,
@@ -646,10 +684,13 @@ impl v2::HostConnection for crate::InstanceState {
 
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await?;
+        let (mut conn, addr) = self.get_conn_v2(connection)?;
+        if is_session_mutating_command(&command) {
+            self.connection_cache.invalidate(&self.component_id, &addr);
+        }
 
         let arguments = arguments.into_iter().map(to_v3_param);
-        Ok(operations::execute(conn, command, arguments)
+        Ok(operations::execute(&mut conn, command, arguments)
             .await?
             .into_v2())
     }
