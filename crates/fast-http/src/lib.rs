@@ -11,6 +11,7 @@ pub mod http1;
 pub mod imports;
 pub mod mailbox;
 pub mod pool;
+mod rng;
 pub mod wasip3;
 
 use std::collections::HashMap;

@@ -457,6 +457,7 @@ fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
 async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: Rc<WorkerState>) {
     let mut rbuf = Vec::<u8>::with_capacity(16 * 1024);
     let mut wbuf = Vec::<u8>::with_capacity(16 * 1024);
+    let mut coalesce_buf = Vec::<u8>::new();
     let mut idle_sleep = pin!(tokio::time::sleep(IDLE_TIMEOUT));
     let mut last_timer_reset = state.coarse_secs.get();
 
@@ -466,6 +467,15 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
             match parse_head(&rbuf) {
                 Ok(Some(h)) => break h,
                 Ok(None) => {
+                    if !coalesce_buf.is_empty() {
+                        if write_all_fast_tcp(&mut stream, &coalesce_buf)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        coalesce_buf.clear();
+                    }
                     if rbuf.capacity() - rbuf.len() < 4096 {
                         rbuf.reserve(8192);
                     }
@@ -491,12 +501,29 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
                     }
                 }
                 Err(code) => {
+                    if !coalesce_buf.is_empty() {
+                        let _ = write_all_fast_tcp(&mut stream, &coalesce_buf).await;
+                        coalesce_buf.clear();
+                    }
                     write_simple_error(&mut wbuf, code, reason(code).as_bytes());
                     let _ = stream.write_all(&wbuf).await;
                     return;
                 }
             }
         };
+
+        // Flush coalesced responses before sending 100-continue or waiting on a request body.
+        if !coalesce_buf.is_empty()
+            && (head.chunked || rbuf.len() < head.body_start + head.content_length)
+        {
+            if write_all_fast_tcp(&mut stream, &coalesce_buf)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            coalesce_buf.clear();
+        }
 
         // Acknowledge Expect: 100-continue before waiting for the request body.
         if head.expect_continue
@@ -548,8 +575,19 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
 
         dispatch_http_request(&state, req, client_addr, false, &mut wbuf).await;
 
-        // Fast-path write: try non-blocking write first before awaiting
-        if let Err(()) = write_all_fast_tcp(&mut stream, &wbuf).await {
+        let has_pipelined = head.keep_alive && consumed < rbuf.len();
+        if has_pipelined && coalesce_buf.len() + wbuf.len() < 64 * 1024 {
+            coalesce_buf.extend_from_slice(&wbuf);
+        } else if !coalesce_buf.is_empty() {
+            coalesce_buf.extend_from_slice(&wbuf);
+            if write_all_fast_tcp(&mut stream, &coalesce_buf)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            coalesce_buf.clear();
+        } else if write_all_fast_tcp(&mut stream, &wbuf).await.is_err() {
             return;
         }
 
