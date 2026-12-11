@@ -10,13 +10,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aes::Aes256;
 use bytes::Bytes;
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
-use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use wasmtime::{Caller, Linker, Memory, Result, StoreLimits, TypedFunc};
 
+use crate::crypto;
 use crate::extract::strip_wasi_p2_version;
 use crate::rng::{MAX_RANDOM_BYTES, WorkerRng};
 
@@ -479,8 +477,8 @@ pub fn register_imports(
             register_wasip1(linker)?;
             continue;
         }
-        if module == "lean:crypto/v1" {
-            register_lean_crypto(linker)?;
+        if module == crypto::CRYPTO_MODULE {
+            crypto::add_to_linker(linker)?;
             continue;
         }
         let Some(base) = strip_wasi_p2_version(module) else {
@@ -2306,82 +2304,5 @@ fn register_wasip1(linker: &mut Linker<Host>) -> Result<()> {
     linker.func_wrap(m, "proc_exit", |code: u32| -> Result<()> {
         wasmtime::bail!("guest proc_exit({code})")
     })?;
-    Ok(())
-}
-
-fn register_lean_crypto(linker: &mut Linker<Host>) -> Result<()> {
-    let m = "lean:crypto/v1";
-    linker.func_wrap(
-        m,
-        "sha256",
-        |mut c: Caller<'_, Host>, in_p: u32, in_l: u32, out_p: u32| -> Result<u32> {
-            let data = mem_read_vec(&c, in_p, in_l)?;
-            let digest = Sha256::digest(&data);
-            mem_write(&mut c, out_p, &digest)?;
-            Ok(32)
-        },
-    )?;
-    linker.func_wrap(
-        m,
-        "hmac_sha256",
-        |mut c: Caller<'_, Host>, kp: u32, kl: u32, dp: u32, dl: u32, out_p: u32| -> Result<u32> {
-            let key = mem_read_vec(&c, kp, kl)?;
-            let data = mem_read_vec(&c, dp, dl)?;
-            let mac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
-            let tag = ring::hmac::sign(&mac_key, &data);
-            mem_write(&mut c, out_p, tag.as_ref())?;
-            Ok(32)
-        },
-    )?;
-    linker.func_wrap(
-        m,
-        "aes256_cbc_encrypt",
-        |mut c: Caller<'_, Host>,
-         kp: u32,
-         ivp: u32,
-         ptp: u32,
-         ptl: u32,
-         out_p: u32,
-         out_cap: u32|
-         -> Result<i32> {
-            let key = mem_read_vec(&c, kp, 32)?;
-            let iv = mem_read_vec(&c, ivp, 16)?;
-            let pt = mem_read_vec(&c, ptp, ptl)?;
-            let enc = cbc::Encryptor::<Aes256>::new_from_slices(&key, &iv)
-                .map_err(|_| wasmtime::format_err!("invalid aes key/iv"))?;
-            let ct = enc.encrypt_padded_vec_mut::<Pkcs7>(&pt);
-            if ct.len() > out_cap as usize {
-                return Ok(-1);
-            }
-            mem_write(&mut c, out_p, &ct)?;
-            Ok(ct.len() as i32)
-        },
-    )?;
-    linker.func_wrap(
-        m,
-        "aes256_cbc_decrypt",
-        |mut c: Caller<'_, Host>,
-         kp: u32,
-         ivp: u32,
-         ctp: u32,
-         ctl: u32,
-         out_p: u32,
-         out_cap: u32|
-         -> Result<i32> {
-            let key = mem_read_vec(&c, kp, 32)?;
-            let iv = mem_read_vec(&c, ivp, 16)?;
-            let ct = mem_read_vec(&c, ctp, ctl)?;
-            let dec = cbc::Decryptor::<Aes256>::new_from_slices(&key, &iv)
-                .map_err(|_| wasmtime::format_err!("invalid aes key/iv"))?;
-            let Ok(pt) = dec.decrypt_padded_vec_mut::<Pkcs7>(&ct) else {
-                return Ok(-1);
-            };
-            if pt.len() > out_cap as usize {
-                return Ok(-1);
-            }
-            mem_write(&mut c, out_p, &pt)?;
-            Ok(pt.len() as i32)
-        },
-    )?;
     Ok(())
 }
