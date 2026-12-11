@@ -98,7 +98,7 @@ pub(crate) fn maybe_compress_http1_response(
     request_headers: &[u8],
     wbuf: &mut Vec<u8>,
 ) {
-    if method.eq_ignore_ascii_case(b"HEAD") || !accepts_gzip(request_headers) {
+    if method.eq_ignore_ascii_case(b"HEAD") {
         return;
     }
     let Some(head_end) = memchr::memmem::find(wbuf, b"\r\n\r\n") else {
@@ -115,11 +115,12 @@ pub(crate) fn maybe_compress_http1_response(
         return;
     };
     let status_line = &head[..status_end];
-    // Skip 1xx, 204, 304 responses.
+    // Skip 1xx, 204, 206 Partial Content, and 304 responses.
     if let Some(sp) = memchr::memchr(b' ', status_line) {
         let code_bytes = &status_line[sp + 1..];
         if code_bytes.starts_with(b"1")
             || code_bytes.starts_with(b"204")
+            || code_bytes.starts_with(b"206")
             || code_bytes.starts_with(b"304")
         {
             return;
@@ -141,6 +142,7 @@ pub(crate) fn maybe_compress_http1_response(
         let val = line[colon + 1..].trim_ascii();
         if name.eq_ignore_ascii_case(b"content-encoding")
             || name.eq_ignore_ascii_case(b"transfer-encoding")
+            || name.eq_ignore_ascii_case(b"content-range")
         {
             return;
         }
@@ -156,6 +158,17 @@ pub(crate) fn maybe_compress_http1_response(
     }
 
     if !compressible {
+        return;
+    }
+
+    if !accepts_gzip(request_headers) {
+        if !has_vary_accept_encoding {
+            let mut rebuilt = Vec::with_capacity(wbuf.len() + 24);
+            rebuilt.extend_from_slice(&wbuf[..head_end]);
+            rebuilt.extend_from_slice(b"\r\nvary: accept-encoding\r\n\r\n");
+            rebuilt.extend_from_slice(&wbuf[body_start..]);
+            *wbuf = rebuilt;
+        }
         return;
     }
 
@@ -180,10 +193,22 @@ pub(crate) fn maybe_compress_http1_response(
         let line_len = memchr::memmem::find(rem, b"\r\n").unwrap_or(rem.len());
         let line = &rem[..line_len];
         cursor += line_len + 2;
-        if let Some(colon) = memchr::memchr(b':', line)
-            && line[..colon].eq_ignore_ascii_case(b"content-length")
-        {
-            continue;
+        if let Some(colon) = memchr::memchr(b':', line) {
+            let name = &line[..colon];
+            if name.eq_ignore_ascii_case(b"content-length") {
+                continue;
+            }
+            // RFC 9110 §8.8.3: weaken strong ETags when changing the representation encoding.
+            if name.eq_ignore_ascii_case(b"etag") {
+                let val = line[colon + 1..].trim_ascii();
+                if val.starts_with(b"\"") {
+                    rebuilt.extend_from_slice(name);
+                    rebuilt.extend_from_slice(b": W/");
+                    rebuilt.extend_from_slice(val);
+                    rebuilt.extend_from_slice(b"\r\n");
+                    continue;
+                }
+            }
         }
         rebuilt.extend_from_slice(line);
         rebuilt.extend_from_slice(b"\r\n");
@@ -259,5 +284,50 @@ mod tests {
         let orig = png_resp.clone();
         maybe_compress_http1_response(b"GET", b"Accept-Encoding: gzip", &mut png_resp);
         assert_eq!(png_resp, orig);
+    }
+
+    #[test]
+    fn adds_vary_when_client_omits_gzip_skips_206_and_weakens_strong_etag() {
+        let body = "hello world ".repeat(200);
+
+        // 1. Identity response still gets Vary: accept-encoding for shared caches.
+        let mut no_gzip = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes();
+        maybe_compress_http1_response(b"GET", b"Host: example.com", &mut no_gzip);
+        let head_end = memchr::memmem::find(&no_gzip, b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&no_gzip[..head_end]).unwrap();
+        assert!(!head.contains("content-encoding: gzip"));
+        assert!(head.contains("vary: accept-encoding"));
+        assert_eq!(&no_gzip[head_end + 4..], body.as_bytes());
+
+        // 2. 206 Partial Content / Content-Range is never compressed.
+        let mut partial = format!(
+            "HTTP/1.1 206 Partial Content\r\ncontent-type: text/plain\r\ncontent-range: bytes 0-{}/{}\r\ncontent-length: {}\r\n\r\n{}",
+            body.len() - 1,
+            body.len() * 2,
+            body.len(),
+            body
+        )
+        .into_bytes();
+        let orig_partial = partial.clone();
+        maybe_compress_http1_response(b"GET", b"Accept-Encoding: gzip", &mut partial);
+        assert_eq!(partial, orig_partial);
+
+        // 3. Strong ETag is weakened to W/"..." when gzip-encoded.
+        let mut with_etag = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\netag: \"abc123\"\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes();
+        maybe_compress_http1_response(b"GET", b"Accept-Encoding: gzip", &mut with_etag);
+        let head_end = memchr::memmem::find(&with_etag, b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&with_etag[..head_end]).unwrap();
+        assert!(head.contains("content-encoding: gzip"));
+        assert!(head.contains("etag: W/\"abc123\""));
     }
 }
