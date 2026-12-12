@@ -9,15 +9,20 @@ use spin_factors::RuntimeFactors;
 use spin_trigger::{App, Trigger, TriggerApp, cli::NoCliArgs};
 use spin_world::exports::fermyon::spin::inbound_redis as v1;
 use spin_world::exports::spin::redis::inbound_redis as v3;
-use tokio::{sync::Semaphore, task::JoinSet};
+use tokio::{
+    sync::{Mutex, Semaphore, mpsc, oneshot},
+    task::JoinSet,
+};
 use tracing::{Level, instrument};
 
 const MAX_CONCURRENCY_ENV: &str = "SPIN_REDIS_MAX_CONCURRENCY";
 const MAX_INSTANCE_COUNT_ENV: &str = "SPIN_MAX_INSTANCE_COUNT";
+const MAX_INSTANCE_REUSE_COUNT_ENV: &str = "SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT";
 const WASMTIME_INSTANCE_COUNT_ENV: &str = "SPIN_WASMTIME_INSTANCE_COUNT";
 const DEFAULT_POOL_INSTANCE_LIMIT: usize = 1_000;
 const MIN_DEFAULT_CONCURRENCY: usize = 16;
 const MAX_DEFAULT_CONCURRENCY: usize = 64;
+const DEFAULT_REDIS_INSTANCE_REUSE_COUNT: usize = 128;
 
 fn default_max_concurrency() -> usize {
     std::thread::available_parallelism()
@@ -64,6 +69,14 @@ fn parse_max_concurrency(
         .min(pool_limit)
         .min(Semaphore::MAX_PERMITS.min(u32::MAX as usize))
         .max(1)
+}
+
+fn max_instance_reuse_count() -> usize {
+    parse_positive_usize(
+        std::env::var(MAX_INSTANCE_REUSE_COUNT_ENV).ok().as_deref(),
+        MAX_INSTANCE_REUSE_COUNT_ENV,
+        DEFAULT_REDIS_INSTANCE_REUSE_COUNT,
+    )
 }
 
 fn max_concurrency() -> usize {
@@ -199,7 +212,8 @@ struct Subscriber<F: RuntimeFactors> {
     client: Client,
     trigger_app: Arc<TriggerApp<RedisTrigger, F>>,
     channel_components: ChannelComponents,
-    handlers: HashMap<String, HandlerType>,
+    handlers: HashMap<String, Arc<HandlerType>>,
+    v3_pools: HashMap<String, Arc<V3ActorPool<F>>>,
     concurrency: usize,
     semaphore: Arc<Semaphore>,
 }
@@ -214,13 +228,29 @@ impl<F: RuntimeFactors> Subscriber<F> {
     ) -> anyhow::Result<Self> {
         let client = Client::open(address)?;
         let mut handlers = HashMap::new();
+        let mut v3_pools = HashMap::new();
+        let instance_reuse_count = max_instance_reuse_count();
         for components in channel_components.values() {
             for component_id in components {
                 if !handlers.contains_key(component_id) {
                     let pre = trigger_app.get_instance_pre(component_id)?;
-                    let handler_type = HandlerType::from_instance_pre(pre).with_context(|| {
-                        format!("failed to resolve Redis handler for component {component_id:?}")
-                    })?;
+                    let handler_type =
+                        Arc::new(HandlerType::from_instance_pre(pre).with_context(|| {
+                            format!(
+                                "failed to resolve Redis handler for component {component_id:?}"
+                            )
+                        })?);
+                    if instance_reuse_count > 1 && matches!(&*handler_type, HandlerType::V3(_)) {
+                        v3_pools.insert(
+                            component_id.clone(),
+                            Arc::new(V3ActorPool::new(
+                                trigger_app.clone(),
+                                component_id.clone(),
+                                handler_type.clone(),
+                                instance_reuse_count,
+                            )),
+                        );
+                    }
                     handlers.insert(component_id.clone(), handler_type);
                 }
             }
@@ -230,6 +260,7 @@ impl<F: RuntimeFactors> Subscriber<F> {
             trigger_app,
             channel_components,
             handlers,
+            v3_pools,
             concurrency,
             semaphore,
         })
@@ -345,13 +376,19 @@ impl<F: RuntimeFactors> Subscriber<F> {
             format!("no pre-resolved Redis handler for component {component_id:?}")
         })?;
 
+        if matches!(&**handler_type, HandlerType::V3(_))
+            && let Some(pool) = self.v3_pools.get(component_id)
+        {
+            return pool.dispatch(msg.get_payload_bytes().to_vec()).await;
+        }
+
         let (instance, mut store) = self
             .trigger_app
             .prepare(component_id)?
             .instantiate(())
             .await?;
 
-        match handler_type {
+        match &**handler_type {
             HandlerType::V1(guest_indices) => {
                 let guest = guest_indices.load(&mut store, &instance)?;
 
@@ -379,6 +416,136 @@ impl<F: RuntimeFactors> Subscriber<F> {
             }
         }
     }
+}
+
+struct RedisJob {
+    payload: Vec<u8>,
+    respond: oneshot::Sender<(anyhow::Result<()>, bool)>,
+}
+
+struct V3Actor {
+    tx: mpsc::Sender<RedisJob>,
+}
+
+struct V3ActorPool<F: RuntimeFactors> {
+    trigger_app: Arc<TriggerApp<RedisTrigger, F>>,
+    component_id: String,
+    handler_type: Arc<HandlerType>,
+    max_reuse_count: usize,
+    idle: Mutex<Vec<V3Actor>>,
+}
+
+impl<F: RuntimeFactors> V3ActorPool<F> {
+    fn new(
+        trigger_app: Arc<TriggerApp<RedisTrigger, F>>,
+        component_id: String,
+        handler_type: Arc<HandlerType>,
+        max_reuse_count: usize,
+    ) -> Self {
+        Self {
+            trigger_app,
+            component_id,
+            handler_type,
+            max_reuse_count,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn checkout(self: &Arc<Self>) -> V3Actor {
+        if let Some(actor) = self.idle.lock().await.pop() {
+            return actor;
+        }
+
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(run_v3_actor(
+            self.trigger_app.clone(),
+            self.component_id.clone(),
+            self.handler_type.clone(),
+            self.max_reuse_count,
+            rx,
+        ));
+        V3Actor { tx }
+    }
+
+    async fn checkin(&self, actor: V3Actor) {
+        self.idle.lock().await.push(actor);
+    }
+
+    async fn dispatch(self: &Arc<Self>, payload: Vec<u8>) -> anyhow::Result<()> {
+        let actor = self.checkout().await;
+        let (respond_tx, respond_rx) = oneshot::channel();
+        if actor
+            .tx
+            .send(RedisJob {
+                payload,
+                respond: respond_tx,
+            })
+            .await
+            .is_err()
+        {
+            anyhow::bail!("Redis actor stopped before receiving message");
+        }
+        let (result, reusable) = respond_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("Redis actor stopped while handling message"))?;
+        if reusable && result.is_ok() {
+            self.checkin(actor).await;
+        }
+        result
+    }
+}
+
+async fn run_v3_actor<F: RuntimeFactors>(
+    trigger_app: Arc<TriggerApp<RedisTrigger, F>>,
+    component_id: String,
+    handler_type: Arc<HandlerType>,
+    max_reuse_count: usize,
+    mut rx: mpsc::Receiver<RedisJob>,
+) {
+    let HandlerType::V3(guest_indices) = &*handler_type else {
+        return;
+    };
+
+    let builder = match trigger_app.prepare(&component_id) {
+        Ok(builder) => builder,
+        Err(e) => {
+            tracing::error!("failed to prepare Redis actor {component_id}: {e}");
+            return;
+        }
+    };
+    let (instance, mut store) = match builder.instantiate(()).await {
+        Ok(instantiated) => instantiated,
+        Err(e) => {
+            tracing::error!("failed to instantiate Redis actor {component_id}: {e}");
+            return;
+        }
+    };
+    let guest = match guest_indices.load(&mut store, &instance) {
+        Ok(guest) => guest,
+        Err(e) => {
+            tracing::error!("failed to load Redis actor guest {component_id}: {e}");
+            return;
+        }
+    };
+
+    let mut uses = 0usize;
+    let _ = std::pin::pin!(store.as_mut().run_concurrent(async |accessor| {
+        while let Some(job) = rx.recv().await {
+            uses += 1;
+            let call = guest.call_handle_message(accessor, job.payload).await;
+            let result = match call {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(anyhow::anyhow!("Redis handler returned an error: {e:?}")),
+                Err(e) => Err(anyhow::anyhow!("Redis handler call failed: {e}")),
+            };
+            let reusable = result.is_ok() && uses < max_reuse_count;
+            let _ = job.respond.send((result, reusable));
+            if !reusable {
+                break;
+            }
+        }
+    }))
+    .await;
 }
 
 /// The type of Redis handler export used by a component.
