@@ -424,6 +424,9 @@ fn build_opts(address: &str) -> Result<Opts, mysql_async::Error> {
         .query_pairs()
         .any(|(k, _)| k == "pool_min" || k == "pool_max");
     let has_reset_param = url.query_pairs().any(|(k, _)| k == "reset_connection");
+    let has_inactive_ttl_param = url
+        .query_pairs()
+        .any(|(k, _)| k == "inactive_connection_ttl");
     let opts: Opts = cleaned_url.as_str().try_into()?;
     let mut pool_opts = opts.pool_opts().clone();
     if !has_pool_param {
@@ -436,6 +439,14 @@ fn build_opts(address: &str) -> Result<Opts, mysql_async::Error> {
         // additional client-server round trip for every logical Spin connection.
         // Match native pool behavior while preserving an explicit guest override.
         pool_opts = pool_opts.with_reset_connection(false);
+    }
+    if !has_inactive_ttl_param {
+        // With the upstream default TTL of zero, `mysql_async` immediately
+        // discards every idle connection above the lower pool bound. Under a
+        // concurrent workload that constantly creates and closes TCP sessions.
+        // Retain connections up to the configured upper bound like native
+        // database pools do, while preserving an explicit guest override.
+        pool_opts = pool_opts.with_inactive_connection_ttl(Duration::from_secs(60));
     }
     let builder = OptsBuilder::from_opts(opts)
         .ssl_opts(if use_ssl {
@@ -519,5 +530,20 @@ mod test {
         // remind us to do it the non-obvious way
         let address = "mysql://myuser:password@127.0.0.1/db?SsLmOdE=VERIFY_CA&pool_max=10&honk=paarp&nonsense=twaddle";
         build_opts(address).expect_err("error should have errored");
+    }
+    #[test]
+    fn test_mysql_pool_inactive_ttl_defaults_on_but_can_be_overridden() {
+        let default = build_opts("mysql://myuser:password@127.0.0.1/db").unwrap();
+        assert_eq!(
+            default.pool_opts().inactive_connection_ttl(),
+            Duration::from_secs(60)
+        );
+
+        let explicit =
+            build_opts("mysql://myuser:password@127.0.0.1/db?inactive_connection_ttl=0").unwrap();
+        assert_eq!(
+            explicit.pool_opts().inactive_connection_ttl(),
+            Duration::ZERO
+        );
     }
 }
