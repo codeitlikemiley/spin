@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use futures::{StreamExt, TryFutureExt};
@@ -18,11 +22,18 @@ use tracing::{Level, instrument};
 const MAX_CONCURRENCY_ENV: &str = "SPIN_REDIS_MAX_CONCURRENCY";
 const MAX_INSTANCE_COUNT_ENV: &str = "SPIN_MAX_INSTANCE_COUNT";
 const MAX_INSTANCE_REUSE_COUNT_ENV: &str = "SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT";
+const MAX_IDLE_ACTORS_ENV: &str = "SPIN_REDIS_MAX_IDLE_ACTORS";
+const ACTOR_IDLE_TIMEOUT_SECS_ENV: &str = "SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS";
 const WASMTIME_INSTANCE_COUNT_ENV: &str = "SPIN_WASMTIME_INSTANCE_COUNT";
 const DEFAULT_POOL_INSTANCE_LIMIT: usize = 1_000;
 const MIN_DEFAULT_CONCURRENCY: usize = 16;
 const MAX_DEFAULT_CONCURRENCY: usize = 64;
+/// Default number of messages a WASIp3 Redis actor may handle before it is retired.
+/// Guest globals and linear memory persist across those messages; set
+/// `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT=1` to restore a fresh instance per message.
 const DEFAULT_REDIS_INSTANCE_REUSE_COUNT: usize = 128;
+const DEFAULT_MAX_IDLE_ACTORS: usize = MAX_DEFAULT_CONCURRENCY;
+const DEFAULT_ACTOR_IDLE_TIMEOUT_SECS: u64 = 60;
 
 fn default_max_concurrency() -> usize {
     std::thread::available_parallelism()
@@ -71,12 +82,40 @@ fn parse_max_concurrency(
         .max(1)
 }
 
-fn max_instance_reuse_count() -> usize {
+fn parse_max_instance_reuse_count(value: Option<&str>) -> usize {
     parse_positive_usize(
-        std::env::var(MAX_INSTANCE_REUSE_COUNT_ENV).ok().as_deref(),
+        value,
         MAX_INSTANCE_REUSE_COUNT_ENV,
         DEFAULT_REDIS_INSTANCE_REUSE_COUNT,
     )
+}
+
+fn max_instance_reuse_count() -> usize {
+    parse_max_instance_reuse_count(std::env::var(MAX_INSTANCE_REUSE_COUNT_ENV).ok().as_deref())
+}
+
+fn max_idle_actors() -> usize {
+    parse_positive_usize(
+        std::env::var(MAX_IDLE_ACTORS_ENV).ok().as_deref(),
+        MAX_IDLE_ACTORS_ENV,
+        DEFAULT_MAX_IDLE_ACTORS,
+    )
+}
+
+fn actor_idle_timeout() -> Duration {
+    Duration::from_secs(parse_positive_usize(
+        std::env::var(ACTOR_IDLE_TIMEOUT_SECS_ENV).ok().as_deref(),
+        ACTOR_IDLE_TIMEOUT_SECS_ENV,
+        DEFAULT_ACTOR_IDLE_TIMEOUT_SECS as usize,
+    ) as u64)
+}
+
+fn use_v3_actor_pool(instance_reuse_count: usize, is_v3: bool) -> bool {
+    instance_reuse_count > 1 && is_v3
+}
+
+fn reusable_actor_result(result: &anyhow::Result<()>, uses: usize, max_reuse_count: usize) -> bool {
+    result.is_ok() && uses < max_reuse_count
 }
 
 fn max_concurrency() -> usize {
@@ -90,6 +129,13 @@ fn max_concurrency() -> usize {
     )
 }
 
+/// Redis trigger.
+///
+/// WASIp3 Redis actors are reused for up to `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT`
+/// messages (default 128), so guest globals and linear memory persist across
+/// those messages. Set it to `1` for a fresh instance per message. Idle actors
+/// are bounded by `SPIN_REDIS_MAX_IDLE_ACTORS` (default 64) and are discarded
+/// after `SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS` seconds (default 60).
 pub struct RedisTrigger;
 
 /// Redis trigger metadata.
@@ -240,7 +286,10 @@ impl<F: RuntimeFactors> Subscriber<F> {
                                 "failed to resolve Redis handler for component {component_id:?}"
                             )
                         })?);
-                    if instance_reuse_count > 1 && matches!(&*handler_type, HandlerType::V3(_)) {
+                    if use_v3_actor_pool(
+                        instance_reuse_count,
+                        matches!(&*handler_type, HandlerType::V3(_)),
+                    ) {
                         v3_pools.insert(
                             component_id.clone(),
                             Arc::new(V3ActorPool::new(
@@ -423,6 +472,42 @@ type RedisJobResult = (anyhow::Result<()>, bool);
 struct V3Actor {
     tx: mpsc::Sender<Vec<u8>>,
     result_rx: mpsc::Receiver<RedisJobResult>,
+    idle_since: Option<Instant>,
+}
+
+struct IdleV3Actors {
+    actors: Vec<V3Actor>,
+    capacity: usize,
+    idle_timeout: Duration,
+}
+
+impl IdleV3Actors {
+    fn new(capacity: usize, idle_timeout: Duration) -> Self {
+        Self {
+            actors: Vec::new(),
+            capacity,
+            idle_timeout,
+        }
+    }
+
+    fn checkout(&mut self) -> Option<V3Actor> {
+        while let Some(mut actor) = self.actors.pop() {
+            let idle_for = actor.idle_since.map(|since| since.elapsed());
+            if idle_for.is_none_or(|idle_for| idle_for < self.idle_timeout) {
+                actor.idle_since = None;
+                return Some(actor);
+            }
+        }
+        None
+    }
+
+    fn checkin(&mut self, mut actor: V3Actor) {
+        if self.actors.len() >= self.capacity {
+            return;
+        }
+        actor.idle_since = Some(Instant::now());
+        self.actors.push(actor);
+    }
 }
 
 struct V3ActorPool<F: RuntimeFactors> {
@@ -430,7 +515,7 @@ struct V3ActorPool<F: RuntimeFactors> {
     component_id: String,
     handler_type: Arc<HandlerType>,
     max_reuse_count: usize,
-    idle: Mutex<Vec<V3Actor>>,
+    idle: Mutex<IdleV3Actors>,
 }
 
 impl<F: RuntimeFactors> V3ActorPool<F> {
@@ -445,12 +530,12 @@ impl<F: RuntimeFactors> V3ActorPool<F> {
             component_id,
             handler_type,
             max_reuse_count,
-            idle: Mutex::new(Vec::new()),
+            idle: Mutex::new(IdleV3Actors::new(max_idle_actors(), actor_idle_timeout())),
         }
     }
 
     async fn checkout(self: &Arc<Self>) -> V3Actor {
-        if let Some(actor) = self.idle.lock().await.pop() {
+        if let Some(actor) = self.idle.lock().await.checkout() {
             return actor;
         }
 
@@ -464,11 +549,15 @@ impl<F: RuntimeFactors> V3ActorPool<F> {
             rx,
             result_tx,
         ));
-        V3Actor { tx, result_rx }
+        V3Actor {
+            tx,
+            result_rx,
+            idle_since: None,
+        }
     }
 
     async fn checkin(&self, actor: V3Actor) {
-        self.idle.lock().await.push(actor);
+        self.idle.lock().await.checkin(actor);
     }
 
     async fn dispatch(self: &Arc<Self>, payload: Vec<u8>) -> anyhow::Result<()> {
@@ -488,6 +577,16 @@ impl<F: RuntimeFactors> V3ActorPool<F> {
     }
 }
 
+async fn fail_v3_actor_start(
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    result_tx: mpsc::Sender<RedisJobResult>,
+    error: anyhow::Error,
+) {
+    if rx.recv().await.is_some() {
+        let _ = result_tx.send((Err(error), false)).await;
+    }
+}
+
 async fn run_v3_actor<F: RuntimeFactors>(
     trigger_app: Arc<TriggerApp<RedisTrigger, F>>,
     component_id: String,
@@ -503,21 +602,27 @@ async fn run_v3_actor<F: RuntimeFactors>(
     let builder = match trigger_app.prepare(&component_id) {
         Ok(builder) => builder,
         Err(e) => {
-            tracing::error!("failed to prepare Redis actor {component_id}: {e}");
+            let error = anyhow::anyhow!("failed to prepare Redis actor {component_id}: {e}");
+            tracing::error!(%error);
+            fail_v3_actor_start(rx, result_tx, error).await;
             return;
         }
     };
     let (instance, mut store) = match builder.instantiate(()).await {
         Ok(instantiated) => instantiated,
         Err(e) => {
-            tracing::error!("failed to instantiate Redis actor {component_id}: {e}");
+            let error = anyhow::anyhow!("failed to instantiate Redis actor {component_id}: {e}");
+            tracing::error!(%error);
+            fail_v3_actor_start(rx, result_tx, error).await;
             return;
         }
     };
     let guest = match guest_indices.load(&mut store, &instance) {
         Ok(guest) => guest,
         Err(e) => {
-            tracing::error!("failed to load Redis actor guest {component_id}: {e}");
+            let error = anyhow::anyhow!("failed to load Redis actor guest {component_id}: {e}");
+            tracing::error!(%error);
+            fail_v3_actor_start(rx, result_tx, error).await;
             return;
         }
     };
@@ -532,7 +637,7 @@ async fn run_v3_actor<F: RuntimeFactors>(
                 Ok(Err(e)) => Err(anyhow::anyhow!("Redis handler returned an error: {e:?}")),
                 Err(e) => Err(anyhow::anyhow!("Redis handler call failed: {e}")),
             };
-            let reusable = result.is_ok() && uses < max_reuse_count;
+            let reusable = reusable_actor_result(&result, uses, max_reuse_count);
             let _ = result_tx.send((result, reusable)).await;
             if !reusable {
                 break;
@@ -595,5 +700,97 @@ mod tests {
         assert_eq!(parse_max_concurrency(None, Some("2"), None), 2);
         assert_eq!(parse_max_concurrency(Some("64"), Some("1"), None), 1);
         assert_eq!(parse_max_concurrency(Some("8"), Some("32"), Some("16")), 8);
+    }
+
+    #[test]
+    fn parse_max_instance_reuse_count_defaults_and_overrides() {
+        assert_eq!(parse_max_instance_reuse_count(None), 128);
+        assert_eq!(parse_max_instance_reuse_count(Some("1")), 1);
+        assert_eq!(parse_max_instance_reuse_count(Some(" 32 ")), 32);
+        assert_eq!(parse_max_instance_reuse_count(Some("0")), 128);
+        assert_eq!(parse_max_instance_reuse_count(Some("invalid")), 128);
+    }
+
+    #[test]
+    fn max_instance_reuse_count_uses_default_and_environment_override() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: this test is the only test in the crate that mutates this
+        // variable, and the lock serializes repeated test invocations.
+        unsafe {
+            std::env::remove_var(MAX_INSTANCE_REUSE_COUNT_ENV);
+        }
+        assert_eq!(max_instance_reuse_count(), 128);
+        // SAFETY: same as above.
+        unsafe {
+            std::env::set_var(MAX_INSTANCE_REUSE_COUNT_ENV, "1");
+        }
+        assert_eq!(max_instance_reuse_count(), 1);
+        // SAFETY: same as above.
+        unsafe {
+            std::env::remove_var(MAX_INSTANCE_REUSE_COUNT_ENV);
+        }
+    }
+
+    #[test]
+    fn v3_actor_pool_only_created_for_reusable_v3_handlers() {
+        assert!(use_v3_actor_pool(2, true));
+        assert!(use_v3_actor_pool(128, true));
+        assert!(!use_v3_actor_pool(1, true));
+        assert!(!use_v3_actor_pool(128, false));
+    }
+
+    #[test]
+    fn actor_reuse_retires_at_limit_and_after_error() {
+        let ok: anyhow::Result<()> = Ok(());
+        assert!(reusable_actor_result(&ok, 1, 128));
+        assert!(reusable_actor_result(&ok, 127, 128));
+        assert!(!reusable_actor_result(&ok, 128, 128));
+
+        let err: anyhow::Result<()> = Err(anyhow::anyhow!("handler failed"));
+        assert!(!reusable_actor_result(&err, 1, 128));
+    }
+
+    fn dummy_actor() -> V3Actor {
+        let (tx, _rx) = mpsc::channel(1);
+        let (_result_tx, result_rx) = mpsc::channel(1);
+        V3Actor {
+            tx,
+            result_rx,
+            idle_since: None,
+        }
+    }
+
+    #[test]
+    fn idle_actor_list_is_capped() {
+        let mut idle = IdleV3Actors::new(1, Duration::from_secs(60));
+        idle.checkin(dummy_actor());
+        idle.checkin(dummy_actor());
+        assert_eq!(idle.actors.len(), 1);
+        assert!(idle.checkout().is_some());
+        assert!(idle.checkout().is_none());
+    }
+
+    #[test]
+    fn idle_actor_list_evicts_expired_actors() {
+        let mut idle = IdleV3Actors::new(4, Duration::from_secs(60));
+        idle.checkin(dummy_actor());
+        idle.actors[0].idle_since = Some(Instant::now() - Duration::from_secs(120));
+        assert!(idle.checkout().is_none());
+        assert!(idle.actors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn actor_start_failure_returns_cause_to_dispatcher() {
+        let (tx, rx) = mpsc::channel(1);
+        let (result_tx, mut result_rx) = mpsc::channel(1);
+        tx.send(vec![1, 2, 3]).await.unwrap();
+
+        fail_v3_actor_start(rx, result_tx, anyhow::anyhow!("missing test import")).await;
+
+        let (result, reusable) = result_rx.recv().await.unwrap();
+        assert!(!reusable);
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("missing test import"));
     }
 }

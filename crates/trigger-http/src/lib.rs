@@ -243,6 +243,15 @@ fn parse_duration_range(s: &str) -> Result<Range<Duration>, String> {
     parse_range::<ParsedDuration>(s).map(|v| v.map(|v| v.0))
 }
 
+fn fast_reuse_count_override(reuse_config: InstanceReuseConfig) -> Option<usize> {
+    reuse_config
+        .fast_max_instance_reuse_count
+        .or(match reuse_config.max_instance_reuse_count {
+            Range::Value(DEFAULT_WASIP3_MAX_INSTANCE_REUSE_COUNT) => None,
+            range => Some(max_reuse_count(range)),
+        })
+}
+
 #[derive(Clone, Copy)]
 pub struct InstanceReuseConfig {
     max_instance_reuse_count: Range<usize>,
@@ -518,6 +527,24 @@ mod tests {
     fn max_reuse_count_uses_half_open_range_maximum() {
         assert_eq!(max_reuse_count(Range::Value(128)), 128);
         assert_eq!(max_reuse_count(Range::Bounds(8, 128)), 127);
+    }
+
+    #[test]
+    fn fast_reuse_count_override_only_explicit_or_nondefault_values() {
+        let default = InstanceReuseConfig::default();
+        assert_eq!(fast_reuse_count_override(default), None);
+
+        let mut explicit_128 = default;
+        explicit_128.fast_max_instance_reuse_count = Some(128);
+        assert_eq!(fast_reuse_count_override(explicit_128), Some(128));
+
+        let mut explicit_range = default;
+        explicit_range.fast_max_instance_reuse_count = Some(127);
+        assert_eq!(fast_reuse_count_override(explicit_range), Some(127));
+
+        let mut nondefault = default;
+        nondefault.max_instance_reuse_count = Range::Value(64);
+        assert_eq!(fast_reuse_count_override(nondefault), Some(64));
     }
 
     #[test]

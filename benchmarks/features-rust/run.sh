@@ -39,7 +39,6 @@ stop_process_group() {
   kill -TERM -- "-$pid" 2>/dev/null || true
   pkill -P "$pid" 2>/dev/null || true
   kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
   for _ in $(seq 1 30); do
     pgrep -g "$pid" >/dev/null 2>&1 || break
     sleep 0.1
@@ -143,12 +142,12 @@ bench_spin_mode() {
     fi
     if [ "$disable_fast" = "1" ]; then
       pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/spin_${feat}_${disable_fast}.log" \
-        env SPIN_DISABLE_FAST_HTTP=1 "$SPIN_BIN" up \
+        env SPIN_DISABLE_FAST_HTTP=1 SPIN_OUTBOUND_PG_FAST_RECYCLING=1 "$SPIN_BIN" up \
           -f "$DIR/manifests/$feat/spin.toml" --listen "127.0.0.1:$port" \
           "${extra_args[@]}")
     else
       pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/spin_${feat}_${disable_fast}.log" \
-        "$SPIN_BIN" up \
+        env SPIN_OUTBOUND_PG_FAST_RECYCLING=1 "$SPIN_BIN" up \
           -f "$DIR/manifests/$feat/spin.toml" --listen "127.0.0.1:$port" \
           "${extra_args[@]}")
     fi

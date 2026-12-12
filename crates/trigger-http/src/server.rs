@@ -208,12 +208,7 @@ impl<F: RuntimeFactors> HttpServer<F> {
             // unbounded guest memory growth. The fast engine is explicitly built
             // around long-lived actors and has its own higher default, so only
             // override it when the user supplied a non-default reuse count.
-            max_instance_reuse_count: reuse_config.fast_max_instance_reuse_count.or(
-                match reuse_config.max_instance_reuse_count {
-                    crate::Range::Value(crate::DEFAULT_WASIP3_MAX_INSTANCE_REUSE_COUNT) => None,
-                    range => Some(crate::max_reuse_count(range)),
-                },
-            ),
+            max_instance_reuse_count: crate::fast_reuse_count_override(reuse_config),
         })
     }
 

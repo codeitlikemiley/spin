@@ -65,6 +65,7 @@ impl<D, T: Send + Sync + 'static> wasmtime::component::StreamProducer<D> for Str
                     }
                 }
                 destination.set_buffer(items.into());
+                // Wasmtime delivers the buffered items before observing this drop signal.
                 Poll::Ready(Ok(if closed {
                     StreamResult::Dropped
                 } else {

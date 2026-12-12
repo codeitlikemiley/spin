@@ -20,7 +20,7 @@ Requires Docker (for Postgres 16, MySQL 8.4, Redis 7), `oha`, and `cargo build -
 
 ## Current Optimized Results (this PR)
 
-Measured on Linux with 4 server vCPUs (`0-3`) and 4 load-generator vCPUs (`4-7`), `oha -z 5s -c 64`, 1s HTTP warmup, and 100% HTTP 200 responses. Native is the Axum baseline in this directory; Fast Spin is the WASIp3 fast path. Stock Spin is included only for context.
+Measured on Linux with 4 server vCPUs (`0-3`) and 4 load-generator vCPUs (`4-7`), `oha -z 5s -c 64`, 1s HTTP warmup, and 100% HTTP 200 responses. Native is the Axum baseline in this directory; Fast Spin is the WASIp3 fast path. Stock Spin is included only for context. The benchmark harness explicitly opts into `SPIN_OUTBOUND_PG_FAST_RECYCLING=1` and the MySQL component URL explicitly uses `?reset_connection=false`; neither behavior is a runtime default.
 
 | Capability / route | Native Axum | Fast Spin | Fast vs native | Fast vs stock | Fast latency p50 / p99 |
 |---|---:|---:|---:|---:|---:|
@@ -74,7 +74,7 @@ Important implications:
 Measurement-supported changes in this round include:
 
 - Fast WASIp3 HTTP actor reuse raised the valid no-op floor from roughly **129k** to **145k req/s** before subsequent noise-sensitive runs.
-- PostgreSQL uses `deadpool_postgres::RecyclingMethod::Fast`; MySQL avoids implicit `reset_connection` round trips and retains surge pool connections for 60s. The controlled MySQL route improved from ~**18.5k** to ~**30.5k req/s**, matching the native MySQL baseline.
+- PostgreSQL uses upstream's safe `RecyclingMethod::Clean` by default; these benchmark numbers enable the explicit `SPIN_OUTBOUND_PG_FAST_RECYCLING=1` opt-in. MySQL uses upstream's safe reset-on-recycle behavior by default; these benchmark numbers use the component's explicit `?reset_connection=false` URL opt-out and retain surge pool connections for 60s. The controlled MySQL route improved from ~**18.5k** to ~**30.5k req/s**, matching the native MySQL baseline.
 - Redis trigger actors are reused instead of instantiated per message; exact-count validation processed exactly 10,000/10,000 messages, and throughput improved from ~**20k** to the ~**55–75k msg/s** range depending on concurrency and sample size.
 - Redis actor result channels are reused, improving controlled 100k-message runs from ~**68–69k** to ~**74–75k msg/s** in the earlier validation run.
 - Fast-path Redis connections are now cached per share-nothing worker rather than funneled into one cross-core multiplexed connection. Controlled route measurements improved from ~**63–66k** to ~**81–82k req/s**; the integrated full-suite result was **74.3k req/s** under competing benchmark load.
@@ -90,10 +90,10 @@ Experiments that were reverted because measurement did not support them:
 
 These optimizations preserve the public Spin SDK, `spin.toml`, WASIp2/WASIp3 interfaces, and standard fallback path, but operators should understand the runtime trade-offs:
 
-- PostgreSQL pooled connections use `RecyclingMethod::Fast`; they no longer receive upstream deadpool's multi-statement `Clean` session reset on every recycle.
-- MySQL pooled connections default to `reset_connection=false` and `inactive_connection_ttl=60`. Explicit URL parameters still override these defaults. This preserves prepared statements and avoids connection churn, but idle pools can retain more connections and session state is not automatically reset.
-- Fast WASIp3 HTTP instances may be reused for up to 1,024 requests by default. Explicit executor reuse settings and single-use deadline behavior still take precedence.
-- Redis trigger actors may handle up to 128 messages before recycling. Actors are retired after errors; `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT=1` restores fresh-instance-per-message behavior.
+- PostgreSQL pooled connections use upstream deadpool's multi-statement `Clean` session reset by default. Operators can explicitly opt into `SPIN_OUTBOUND_PG_FAST_RECYCLING=1` for lower latency, but `Fast` does not clear session state between borrowers.
+- MySQL pooled connections use mysql_async's reset-on-recycle behavior by default. Explicitly adding `reset_connection=false` to the connection URL preserves session state and avoids that round trip. `inactive_connection_ttl=60` remains the runtime default unless overridden by the URL, so idle pools can retain more connections than upstream's zero-TTL default.
+- Fast WASIp3 HTTP instances may be reused for up to 1,024 requests by default. This raised measured no-op throughput from roughly 129k to 145k req/s, but guest memory and globals can persist for up to that many requests; the explicit cap bounds that retention compared with unbounded reuse. Explicit executor reuse settings and single-use deadline behavior still take precedence.
+- Redis trigger actors may handle up to 128 messages before recycling, so guest memory and globals persist across those messages. Actors are retired after errors; `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT=1` restores fresh-instance-per-message behavior. Idle actors are capped by `SPIN_REDIS_MAX_IDLE_ACTORS` (default 64) and expire after `SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS` seconds (default 60).
 - Fast-path Redis uses one cached multiplexed connection per worker per `(component, address)` rather than one app-wide connection. This improves core locality but can increase Redis connection count to approximately the fast worker count for a hot component.
 - Run benchmarks on ports outside Linux's ephemeral source-port range (this harness uses 621xx) or widen `net.ipv4.ip_local_port_range`; otherwise loopback benchmark results can be invalidated by address collisions and TIME_WAIT exhaustion.
 

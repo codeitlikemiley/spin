@@ -43,11 +43,11 @@ probe_one() {
   probe_index=$((probe_index + 1))
   local port=$((PORT_BASE + probe_index))
   if command -v taskset >/dev/null 2>&1; then
-    setsid env -u RUST_LOG SPIN_FAST_THREADS=4 taskset -c "$SERVER_CPUS" "$SPIN_BIN" up \
+    setsid env -u RUST_LOG SPIN_FAST_THREADS=4 SPIN_OUTBOUND_PG_FAST_RECYCLING=1 taskset -c "$SERVER_CPUS" "$SPIN_BIN" up \
       -f "$DIR/manifests/$name/spin.toml" --listen "127.0.0.1:$port" \
       "${extra_args[@]}" >"$LOG_DIR/$name.log" 2>&1 &
   else
-    setsid env -u RUST_LOG SPIN_FAST_THREADS=4 "$SPIN_BIN" up \
+    setsid env -u RUST_LOG SPIN_FAST_THREADS=4 SPIN_OUTBOUND_PG_FAST_RECYCLING=1 "$SPIN_BIN" up \
       -f "$DIR/manifests/$name/spin.toml" --listen "127.0.0.1:$port" \
       "${extra_args[@]}" >"$LOG_DIR/$name.log" 2>&1 &
   fi

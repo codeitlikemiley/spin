@@ -423,7 +423,6 @@ fn build_opts(address: &str) -> Result<Opts, mysql_async::Error> {
     let has_pool_param = url
         .query_pairs()
         .any(|(k, _)| k == "pool_min" || k == "pool_max");
-    let has_reset_param = url.query_pairs().any(|(k, _)| k == "reset_connection");
     let has_inactive_ttl_param = url
         .query_pairs()
         .any(|(k, _)| k == "inactive_connection_ttl");
@@ -433,12 +432,6 @@ fn build_opts(address: &str) -> Result<Opts, mysql_async::Error> {
         pool_opts = pool_opts.with_constraints(
             mysql_async::PoolConstraints::new(16, 64).expect("valid MySQL pool constraints"),
         );
-    }
-    if !has_reset_param {
-        // `mysql_async` resets every returned connection by default, costing an
-        // additional client-server round trip for every logical Spin connection.
-        // Match native pool behavior while preserving an explicit guest override.
-        pool_opts = pool_opts.with_reset_connection(false);
     }
     if !has_inactive_ttl_param {
         // With the upstream default TTL of zero, `mysql_async` immediately
@@ -509,15 +502,15 @@ mod test {
     }
 
     #[test]
-    fn test_mysql_pool_reset_defaults_off_but_can_be_overridden() {
+    fn test_mysql_pool_reset_defaults_on_but_can_be_overridden() {
         assert!(
-            !build_opts("mysql://myuser:password@127.0.0.1/db")
+            build_opts("mysql://myuser:password@127.0.0.1/db")
                 .unwrap()
                 .pool_opts()
                 .reset_connection()
         );
         assert!(
-            build_opts("mysql://myuser:password@127.0.0.1/db?reset_connection=true")
+            !build_opts("mysql://myuser:password@127.0.0.1/db?reset_connection=false")
                 .unwrap()
                 .pool_opts()
                 .reset_connection()
