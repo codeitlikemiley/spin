@@ -423,20 +423,29 @@ fn build_opts(address: &str) -> Result<Opts, mysql_async::Error> {
     let has_pool_param = url
         .query_pairs()
         .any(|(k, _)| k == "pool_min" || k == "pool_max");
+    let has_reset_param = url.query_pairs().any(|(k, _)| k == "reset_connection");
     let opts: Opts = cleaned_url.as_str().try_into()?;
-    let mut builder = OptsBuilder::from_opts(opts)
+    let mut pool_opts = opts.pool_opts().clone();
+    if !has_pool_param {
+        pool_opts = pool_opts.with_constraints(
+            mysql_async::PoolConstraints::new(16, 64).expect("valid MySQL pool constraints"),
+        );
+    }
+    if !has_reset_param {
+        // `mysql_async` resets every returned connection by default, costing an
+        // additional client-server round trip for every logical Spin connection.
+        // Match native pool behavior while preserving an explicit guest override.
+        pool_opts = pool_opts.with_reset_connection(false);
+    }
+    let builder = OptsBuilder::from_opts(opts)
         .ssl_opts(if use_ssl {
             Some(SslOpts::default())
         } else {
             None
         })
         .prefer_socket(false)
-        .socket(None::<String>);
-    if !has_pool_param {
-        builder = builder.pool_opts(mysql_async::PoolOpts::new().with_constraints(
-            mysql_async::PoolConstraints::new(16, 64).expect("valid MySQL pool constraints"),
-        ));
-    }
+        .socket(None::<String>)
+        .pool_opts(pool_opts);
     Ok(builder.into())
 }
 
@@ -486,6 +495,22 @@ mod test {
             build_opts(address).unwrap().pool_opts().constraints().max(),
             10
         )
+    }
+
+    #[test]
+    fn test_mysql_pool_reset_defaults_off_but_can_be_overridden() {
+        assert!(
+            !build_opts("mysql://myuser:password@127.0.0.1/db")
+                .unwrap()
+                .pool_opts()
+                .reset_connection()
+        );
+        assert!(
+            build_opts("mysql://myuser:password@127.0.0.1/db?reset_connection=true")
+                .unwrap()
+                .pool_opts()
+                .reset_connection()
+        );
     }
 
     #[test]
