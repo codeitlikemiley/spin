@@ -10,6 +10,7 @@ members = [
     "feat-redis-trigger",
     "feat-outbound-http",
     "probe-sqlite-open",
+    "probe-kv-open",
     "probe-redis-open",
     "probe-pg-open",
     "probe-mysql-open",

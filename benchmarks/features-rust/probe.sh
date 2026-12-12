@@ -90,6 +90,7 @@ probe_one() {
 
 probe_one probe-noop noop
 probe_one probe-variables1 variables
+probe_one probe-kv-open kv
 probe_one probe-sqlite-open sqlite
 probe_one probe-pg-open pg
 probe_one probe-mysql-open mysql

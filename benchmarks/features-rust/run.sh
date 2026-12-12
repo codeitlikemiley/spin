@@ -20,7 +20,39 @@ run_pin() {
   fi
 }
 
+SERVER_PIDS=()
+
+start_pinned() {
+  local cpus="$1"
+  local log="$2"
+  shift 2
+  if command -v taskset >/dev/null 2>&1; then
+    setsid taskset -c "$cpus" "$@" >"$log" 2>&1 &
+  else
+    setsid "$@" >"$log" 2>&1 &
+  fi
+  echo $!
+}
+
+stop_process_group() {
+  local pid="$1"
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  pkill -P "$pid" 2>/dev/null || true
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  for _ in $(seq 1 30); do
+    pgrep -g "$pid" >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  pkill -KILL -g "$pid" 2>/dev/null || true
+}
+
 cleanup() {
+  if ((${#SERVER_PIDS[@]})); then
+    for pid in "${SERVER_PIDS[@]}"; do
+      kill -TERM -- "-$pid" 2>/dev/null || true
+    done
+  fi
   jobs -p | xargs -r kill 2>/dev/null || true
   rm -rf "$LOG_DIR"
 }
@@ -55,8 +87,9 @@ k.close()
 PY
 
 echo "=== 5. Starting local upstream server (127.0.0.1:62109) ==="
-WORKERS=2 run_pin "$LOAD_CPUS" "$DIR/features-axum/target/release/features-axum" 127.0.0.1:62109 --upstream >"$LOG_DIR/upstream.log" 2>&1 &
-UPSTREAM_PID=$!
+UPSTREAM_PID=$(start_pinned "$LOAD_CPUS" "$LOG_DIR/upstream.log" \
+  env WORKERS=2 "$DIR/features-axum/target/release/features-axum" 127.0.0.1:62109 --upstream)
+SERVER_PIDS+=("$UPSTREAM_PID")
 sleep 0.5
 curl -sf http://127.0.0.1:62109/ping >/dev/null
 
@@ -76,21 +109,21 @@ bench_url() {
 
 echo ""
 echo "================ NATIVE AXUM ================"
-WORKERS=4 \
-  SQLITE_DB="$SQLITE_DB" \
-  KV_DB="$KV_DB" \
-  PG_URL="postgres://bench:bench@127.0.0.1:55432/bench" \
-  MYSQL_URL="mysql://bench:bench@127.0.0.1:53306/bench" \
-  REDIS_URL="redis://127.0.0.1:56379" \
-  UPSTREAM_URL="http://127.0.0.1:62109/ping" \
-  run_pin "$SERVER_CPUS" "$DIR/features-axum/target/release/features-axum" 127.0.0.1:62100 >"$LOG_DIR/axum.log" 2>&1 &
-AXUM_PID=$!
+AXUM_PID=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/axum.log" \
+  env WORKERS=4 \
+    SQLITE_DB="$SQLITE_DB" \
+    KV_DB="$KV_DB" \
+    PG_URL="postgres://bench:bench@127.0.0.1:55432/bench" \
+    MYSQL_URL="mysql://bench:bench@127.0.0.1:53306/bench" \
+    REDIS_URL="redis://127.0.0.1:56379" \
+    UPSTREAM_URL="http://127.0.0.1:62109/ping" \
+    "$DIR/features-axum/target/release/features-axum" 127.0.0.1:62100)
+SERVER_PIDS+=("$AXUM_PID")
 for _ in $(seq 1 30); do curl -sf http://127.0.0.1:62100/variables >/dev/null && break; sleep 0.2; done
 for route in variables kv sqlite pg mysql redis outbound-http; do
   bench_url "Axum /$route" "http://127.0.0.1:62100/$route"
 done
-kill "$AXUM_PID" 2>/dev/null || true
-wait "$AXUM_PID" 2>/dev/null || true
+stop_process_group "$AXUM_PID"
 
 bench_spin_mode() {
   local mode_name="$1"
@@ -109,15 +142,17 @@ bench_spin_mode() {
       extra_args+=(--sqlite "@$DIR/seed-sqlite.sql")
     fi
     if [ "$disable_fast" = "1" ]; then
-      SPIN_DISABLE_FAST_HTTP=1 run_pin "$SERVER_CPUS" "$SPIN_BIN" up \
-        -f "$DIR/manifests/$feat/spin.toml" --listen "127.0.0.1:$port" \
-        "${extra_args[@]}" >"$LOG_DIR/spin_${feat}_${disable_fast}.log" 2>&1 &
+      pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/spin_${feat}_${disable_fast}.log" \
+        env SPIN_DISABLE_FAST_HTTP=1 "$SPIN_BIN" up \
+          -f "$DIR/manifests/$feat/spin.toml" --listen "127.0.0.1:$port" \
+          "${extra_args[@]}")
     else
-      run_pin "$SERVER_CPUS" "$SPIN_BIN" up \
-        -f "$DIR/manifests/$feat/spin.toml" --listen "127.0.0.1:$port" \
-        "${extra_args[@]}" >"$LOG_DIR/spin_${feat}_${disable_fast}.log" 2>&1 &
+      pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/spin_${feat}_${disable_fast}.log" \
+        "$SPIN_BIN" up \
+          -f "$DIR/manifests/$feat/spin.toml" --listen "127.0.0.1:$port" \
+          "${extra_args[@]}")
     fi
-    local pid=$!
+    SERVER_PIDS+=("$pid")
     for _ in $(seq 1 80); do
       if curl -sf "http://127.0.0.1:$port/$feat" >/dev/null 2>&1; then
         break
@@ -125,9 +160,7 @@ bench_spin_mode() {
       sleep 0.25
     done
     bench_url "$mode_name /$feat" "http://127.0.0.1:$port/$feat" || true
-    pkill -P "$pid" 2>/dev/null || true
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+    stop_process_group "$pid"
   done
 }
 
@@ -137,9 +170,11 @@ bench_spin_mode "Fast Spin (Current Main)" 0 62120
 bench_native_redis_trigger() {
   echo ""
   echo "================ Native Rust Redis Trigger ================"
-  WORKERS=4 REDIS_URL="redis://127.0.0.1:56379" run_pin "$SERVER_CPUS" \
-    "$DIR/features-axum/target/release/redis-trigger-native" >"$LOG_DIR/native_redis_trigger.log" 2>&1 &
-  local pid=$!
+  local pid
+  pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/native_redis_trigger.log" \
+    env WORKERS=4 REDIS_URL="redis://127.0.0.1:56379" \
+      "$DIR/features-axum/target/release/redis-trigger-native")
+  SERVER_PIDS+=("$pid")
   sleep 0.5
   run_pin "$LOAD_CPUS" python3 - <<'PY2'
 import socket, time
@@ -190,8 +225,7 @@ while True:
         break
     time.sleep(0.002)
 PY2
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  stop_process_group "$pid"
 }
 
 bench_redis_trigger() {
@@ -199,14 +233,16 @@ bench_redis_trigger() {
   local max_conc="$2"
   echo ""
   echo "================ $mode_name (Redis Trigger) ================"
+  local pid
   if [ -n "$max_conc" ]; then
-    SPIN_REDIS_MAX_CONCURRENCY="$max_conc" run_pin "$SERVER_CPUS" "$SPIN_BIN" up \
-      -f "$DIR/manifests/redis-trigger/spin.toml" >"$LOG_DIR/spin_redis_trigger_${max_conc}.log" 2>&1 &
+    pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/spin_redis_trigger_${max_conc}.log" \
+      env SPIN_REDIS_MAX_CONCURRENCY="$max_conc" "$SPIN_BIN" up \
+        -f "$DIR/manifests/redis-trigger/spin.toml")
   else
-    run_pin "$SERVER_CPUS" "$SPIN_BIN" up \
-      -f "$DIR/manifests/redis-trigger/spin.toml" >"$LOG_DIR/spin_redis_trigger_default.log" 2>&1 &
+    pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/spin_redis_trigger_default.log" \
+      "$SPIN_BIN" up -f "$DIR/manifests/redis-trigger/spin.toml")
   fi
-  local pid=$!
+  SERVER_PIDS+=("$pid")
   sleep 2
   run_pin "$LOAD_CPUS" python3 - <<'PY'
 import socket, time
@@ -257,13 +293,11 @@ while True:
         break
     time.sleep(0.002)
 PY
-  pkill -P "$pid" 2>/dev/null || true
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  stop_process_group "$pid"
 }
 
 bench_native_redis_trigger
 bench_redis_trigger "Serial Redis Trigger (SPIN_REDIS_MAX_CONCURRENCY=1)" 1
 bench_redis_trigger "Concurrent Redis Trigger (Default)" ""
 
-kill "$UPSTREAM_PID" 2>/dev/null || true
+stop_process_group "$UPSTREAM_PID"
