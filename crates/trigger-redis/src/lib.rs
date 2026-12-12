@@ -10,7 +10,7 @@ use spin_trigger::{App, Trigger, TriggerApp, cli::NoCliArgs};
 use spin_world::exports::fermyon::spin::inbound_redis as v1;
 use spin_world::exports::spin::redis::inbound_redis as v3;
 use tokio::{
-    sync::{Mutex, Semaphore, mpsc, oneshot},
+    sync::{Mutex, Semaphore, mpsc},
     task::JoinSet,
 };
 use tracing::{Level, instrument};
@@ -418,13 +418,11 @@ impl<F: RuntimeFactors> Subscriber<F> {
     }
 }
 
-struct RedisJob {
-    payload: Vec<u8>,
-    respond: oneshot::Sender<(anyhow::Result<()>, bool)>,
-}
+type RedisJobResult = (anyhow::Result<()>, bool);
 
 struct V3Actor {
-    tx: mpsc::Sender<RedisJob>,
+    tx: mpsc::Sender<Vec<u8>>,
+    result_rx: mpsc::Receiver<RedisJobResult>,
 }
 
 struct V3ActorPool<F: RuntimeFactors> {
@@ -457,14 +455,16 @@ impl<F: RuntimeFactors> V3ActorPool<F> {
         }
 
         let (tx, rx) = mpsc::channel(1);
+        let (result_tx, result_rx) = mpsc::channel(1);
         tokio::spawn(run_v3_actor(
             self.trigger_app.clone(),
             self.component_id.clone(),
             self.handler_type.clone(),
             self.max_reuse_count,
             rx,
+            result_tx,
         ));
-        V3Actor { tx }
+        V3Actor { tx, result_rx }
     }
 
     async fn checkin(&self, actor: V3Actor) {
@@ -472,22 +472,15 @@ impl<F: RuntimeFactors> V3ActorPool<F> {
     }
 
     async fn dispatch(self: &Arc<Self>, payload: Vec<u8>) -> anyhow::Result<()> {
-        let actor = self.checkout().await;
-        let (respond_tx, respond_rx) = oneshot::channel();
-        if actor
-            .tx
-            .send(RedisJob {
-                payload,
-                respond: respond_tx,
-            })
-            .await
-            .is_err()
-        {
+        let mut actor = self.checkout().await;
+        if actor.tx.send(payload).await.is_err() {
             anyhow::bail!("Redis actor stopped before receiving message");
         }
-        let (result, reusable) = respond_rx
+        let (result, reusable) = actor
+            .result_rx
+            .recv()
             .await
-            .map_err(|_| anyhow::anyhow!("Redis actor stopped while handling message"))?;
+            .ok_or_else(|| anyhow::anyhow!("Redis actor stopped while handling message"))?;
         if reusable && result.is_ok() {
             self.checkin(actor).await;
         }
@@ -500,7 +493,8 @@ async fn run_v3_actor<F: RuntimeFactors>(
     component_id: String,
     handler_type: Arc<HandlerType>,
     max_reuse_count: usize,
-    mut rx: mpsc::Receiver<RedisJob>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    result_tx: mpsc::Sender<RedisJobResult>,
 ) {
     let HandlerType::V3(guest_indices) = &*handler_type else {
         return;
@@ -530,16 +524,16 @@ async fn run_v3_actor<F: RuntimeFactors>(
 
     let mut uses = 0usize;
     let _ = std::pin::pin!(store.as_mut().run_concurrent(async |accessor| {
-        while let Some(job) = rx.recv().await {
+        while let Some(payload) = rx.recv().await {
             uses += 1;
-            let call = guest.call_handle_message(accessor, job.payload).await;
+            let call = guest.call_handle_message(accessor, payload).await;
             let result = match call {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(e)) => Err(anyhow::anyhow!("Redis handler returned an error: {e:?}")),
                 Err(e) => Err(anyhow::anyhow!("Redis handler call failed: {e}")),
             };
             let reusable = result.is_ok() && uses < max_reuse_count;
-            let _ = job.respond.send((result, reusable));
+            let _ = result_tx.send((result, reusable)).await;
             if !reusable {
                 break;
             }
