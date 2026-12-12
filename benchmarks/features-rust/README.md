@@ -18,6 +18,89 @@ Reproducible before/after benchmark suite covering Spin's core capabilities:
 
 Requires Docker (for Postgres 16, MySQL 8.4, Redis 7), `oha`, and `cargo build --release --bin spin`.
 
+## Current Optimized Results (this PR)
+
+Measured on Linux with 4 server vCPUs (`0-3`) and 4 load-generator vCPUs (`4-7`), `oha -z 5s -c 64`, 1s HTTP warmup, and 100% HTTP 200 responses. Native is the Axum baseline in this directory; Fast Spin is the WASIp3 fast path. Stock Spin is included only for context.
+
+| Capability / route | Native Axum | Fast Spin | Fast vs native | Fast vs stock | Fast latency p50 / p99 |
+|---|---:|---:|---:|---:|---:|
+| Variables (`GET /variables`) | 353.0k req/s | **115.6k req/s** | 32.7% | 3.3x | 0.55ms / 0.91ms |
+| Key-Value (`GET /kv`) | 85.1k req/s | **84.2k req/s** | **98.9%** | 2.5x | 0.75ms / 1.25ms |
+| SQLite (`GET /sqlite`) | 44.2k req/s | **53.6k req/s** | **121.2%** | 31.2x | 1.08ms / 2.06ms |
+| PostgreSQL (`GET /pg`) | 33.7k req/s | **29.6k req/s** | **87.7%** | 15.7x | 2.10ms / 4.03ms |
+| MySQL (`GET /mysql`) | 32.9k req/s | **31.5k req/s** | **95.9%** | 355x | 1.90ms / 3.99ms |
+| Outbound Redis (`GET /redis`) | 155.0k req/s | **74.3k req/s** | 47.9% | 42.9x | 0.89ms / 1.60ms |
+| Outbound HTTP (`GET /outbound-http`) | 108.3k req/s | **44.6k req/s** | 41.2% | 24.7x | 1.36ms / 2.21ms |
+
+Redis trigger throughput is measured separately with 100,000 pipelined `PUBLISH` messages and a handler that performs one Redis `INCR` per message. The native baseline is bounded to 64 concurrent increments (`NATIVE_REDIS_MAX_CONCURRENCY`, default 64):
+
+| Redis trigger | Throughput | Native parity |
+|---|---:|---:|
+| Native Rust, bounded concurrency 64 | 229.2k msg/s | 100% |
+| Fast Spin WASIp3 actors, default concurrency | **57.4k msg/s** | **25.0%** |
+| Fast Spin WASIp3 actor, `SPIN_REDIS_MAX_CONCURRENCY=1` | 9.3k msg/s | serialization control |
+
+The trigger measurement is much more sensitive to Redis pipelining and actor warmup than the HTTP measurements; use the same 100k-message harness for comparisons rather than mixing it with older 10k-message runs.
+
+## Fixed-Cost and Capability-Open Probes
+
+Run:
+
+```bash
+./benchmarks/features-rust/probe.sh
+```
+
+The probes use the same pinned `oha` settings and isolate the fixed WASIp3 request cost from logical capability-open cost:
+
+| Probe | Throughput | Interpretation |
+|---|---:|---|
+| No-op WASIp3 response | 148.6k req/s | Fixed component invocation + HTTP response floor |
+| One Variables read | 139.4k req/s | One extra host-variable call costs only ~9k req/s at this scale |
+| KV open only | 143.0k req/s | Logical KV opens are effectively amortized |
+| SQLite open only | 100.0k req/s | SQLite connection lookup/open path has measurable fixed cost |
+| PostgreSQL open only | 120.7k req/s | Logical pool checkout is no longer the main bottleneck |
+| MySQL open only | 122.8k req/s | Logical pool checkout is no longer the main bottleneck after TTL fix |
+| Redis open only | 135.6k req/s | Cached multiplexed connections are no longer the main bottleneck |
+
+Important implications:
+
+- A backend-free WASIp3 guest peaks near **149k req/s** on this harness, while the native Axum Variables route reaches **353k req/s**. Variables and outbound HTTP therefore cannot reach full native parity without reducing standard component-model/WASI HTTP resource, stream, future, and canonical-ABI work. Mailbox v2 can go faster because it uses a custom ABI, but these changes intentionally preserve standard WASIp2/WASIp3 portability.
+- The database open probes are high relative to their full routes, so the remaining PostgreSQL/MySQL gap is mostly query execution, row decoding, row conversion into WIT `DbValue`s, and canonical-ABI copies rather than connection establishment.
+- KV, PostgreSQL, and MySQL are at or near native parity on the full workload; SQLite is faster than the native sqlx baseline in this harness.
+- Outbound Redis and outbound HTTP still have the largest native gaps after pooling because every request crosses additional standard WASI resource/stream boundaries.
+
+## Validation Notes for This Round
+
+Measurement-supported changes in this round include:
+
+- Fast WASIp3 HTTP actor reuse raised the valid no-op floor from roughly **129k** to **145k req/s** before subsequent noise-sensitive runs.
+- PostgreSQL uses `deadpool_postgres::RecyclingMethod::Fast`; MySQL avoids implicit `reset_connection` round trips and retains surge pool connections for 60s. The controlled MySQL route improved from ~**18.5k** to ~**30.5k req/s**, matching the native MySQL baseline.
+- Redis trigger actors are reused instead of instantiated per message; exact-count validation processed exactly 10,000/10,000 messages, and throughput improved from ~**20k** to the ~**55–75k msg/s** range depending on concurrency and sample size.
+- Redis actor result channels are reused, improving controlled 100k-message runs from ~**68–69k** to ~**74–75k msg/s** in the earlier validation run.
+- Fast-path Redis connections are now cached per share-nothing worker rather than funneled into one cross-core multiplexed connection. Controlled route measurements improved from ~**63–66k** to ~**81–82k req/s**; the integrated full-suite result was **74.3k req/s** under competing benchmark load.
+- WIT stream production batches currently available rows/items instead of forcing one host interaction per row.
+
+Experiments that were reverted because measurement did not support them:
+
+- Route metadata caching in fast HTTP: no meaningful no-op gain.
+- Direct PostgreSQL row streaming without the forwarding task: no gain and a slight regression.
+- Redis ACL/allocation micro-optimizations: no reproducible gain.
+
+## Behavioral Caveats
+
+These optimizations preserve the public Spin SDK, `spin.toml`, WASIp2/WASIp3 interfaces, and standard fallback path, but operators should understand the runtime trade-offs:
+
+- PostgreSQL pooled connections use `RecyclingMethod::Fast`; they no longer receive upstream deadpool's multi-statement `Clean` session reset on every recycle.
+- MySQL pooled connections default to `reset_connection=false` and `inactive_connection_ttl=60`. Explicit URL parameters still override these defaults. This preserves prepared statements and avoids connection churn, but idle pools can retain more connections and session state is not automatically reset.
+- Fast WASIp3 HTTP instances may be reused for up to 1,024 requests by default. Explicit executor reuse settings and single-use deadline behavior still take precedence.
+- Redis trigger actors may handle up to 128 messages before recycling. Actors are retired after errors; `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT=1` restores fresh-instance-per-message behavior.
+- Fast-path Redis uses one cached multiplexed connection per worker per `(component, address)` rather than one app-wide connection. This improves core locality but can increase Redis connection count to approximately the fast worker count for a hot component.
+- Run benchmarks on ports outside Linux's ephemeral source-port range (this harness uses 621xx) or widen `net.ipv4.ip_local_port_range`; otherwise loopback benchmark results can be invalidated by address collisions and TIME_WAIT exhaustion.
+
+## Historical Results
+
+The sections below are retained for historical comparison. They used earlier harness revisions and sometimes different native absolute throughput, so compare within each section rather than mixing those numbers with the current table above.
+
 ## Phase 0 Unoptimized Baseline (on `main` `cee48899`)
 
 4 server vCPUs (`0-3`) vs 4 load-gen vCPUs (`4-7`), `oha -z 5s -c 64`, 100% HTTP 200:
