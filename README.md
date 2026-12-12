@@ -64,6 +64,12 @@ Same 4vCPU vs 4vCPU harness (`oha -z 5s -c 64`, 100% HTTP 200; Redis trigger: 10
 | **Outbound HTTP** (`GET /outbound-http`) | 96.7k req/s | 1.70k req/s | 1.70k req/s *(fallback)* | **31.4k req/s** *(per-worker `HttpClients`)* | **18.5x** |
 | **Redis Trigger** (`bench:trigger`, 10k msgs) | — | 3.42k msg/s | 3.42k msg/s *(serial)* | **21.1k msg/s** *(cached + concurrent)* | **6.18x** |
 
+### Runtime behavior and settings
+
+Fast WASIp3 HTTP actors handle up to 1,024 requests before recycling; this improves measured no-op throughput but lets guest linear memory and globals persist for more requests than the standard executor's 128-request default. WASIp3 Redis actors are likewise reused for up to `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT` messages (default 128), so guest globals and linear memory persist across those messages. Set it to `1` for a fresh instance per message. Idle Redis actors are bounded by `SPIN_REDIS_MAX_IDLE_ACTORS` (default 64) and discarded after `SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS` seconds (default 60).
+
+PostgreSQL uses safe `deadpool_postgres::RecyclingMethod::Clean` connection recycling by default. Operators can explicitly opt into lower-latency unchecked reuse with `SPIN_OUTBOUND_PG_FAST_RECYCLING=1`. MySQL keeps `mysql_async`'s reset-on-checkout behavior by default; a datasource URL may explicitly opt out with `reset_connection=false`.
+
 ## Getting started
 
 See the [Install Spin](https://spinframework.dev/install) page of the [Spin documentation](https://spinframework.dev) for a detailed
