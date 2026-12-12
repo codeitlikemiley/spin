@@ -17,7 +17,11 @@ use crate::imports::{Host, INCOMING_REQUEST, RESPONSE_OUTPARAM, SpinRouteMeta, r
 use crate::mailbox::{LaravelMailbox, LeanMailbox, write_simple_error};
 
 const DEFAULT_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_MAX_REUSE_COUNT: usize = 100_000;
+// Keeping actors for more than the standard executor's 128 requests improved
+// measured no-op WASIp3 throughput from ~129k to ~145k req/s on the local
+// four-core benchmark. 1,024 retains that throughput while bounding how long
+// guest linear memory and globals can accumulate before recycling.
+const DEFAULT_MAX_REUSE_COUNT: usize = 1_024;
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
 /// Configuration for a single compiled fast HTTP component.

@@ -94,6 +94,17 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Returns a clone backed by a fresh connection cache for use by one
+    /// share-nothing fast-path worker. Keeping the driver task for a
+    /// multiplexed connection on the same worker avoids cross-core channel
+    /// wakeups; standard executor instances continue to share the app cache.
+    pub fn with_worker_connection_cache(&self) -> Self {
+        Self {
+            semaphore: self.semaphore.clone(),
+            connection_cache: RedisConnectionCache::new(),
+        }
+    }
+
     /// Build a standalone Redis [`InstanceState`] outside `FactorsExecutor`
     /// (used by `spin-fast-http` to preserve identical allowlist, blocked-networks,
     /// pooling, and semaphore semantics).
