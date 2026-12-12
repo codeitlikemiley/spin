@@ -112,7 +112,10 @@ fn create_connection_pool(
     tracing::debug!("Build new connection: {config:?}");
 
     let mgr_config = deadpool_postgres::ManagerConfig {
-        recycling_method: deadpool_postgres::RecyclingMethod::Clean,
+        // Match deadpool's default and native database pool behavior: do not
+        // pay a multi-statement cleanup round trip every time a logical
+        // connection is returned. `Fast` still rejects closed connections.
+        recycling_method: deadpool_postgres::RecyclingMethod::Fast,
     };
 
     let mgr = if config.get_ssl_mode() == SslMode::Disable {
