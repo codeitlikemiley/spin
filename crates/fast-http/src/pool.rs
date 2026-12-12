@@ -17,7 +17,7 @@ use crate::imports::{Host, INCOMING_REQUEST, RESPONSE_OUTPARAM, SpinRouteMeta, r
 use crate::mailbox::{LaravelMailbox, LeanMailbox, write_simple_error};
 
 const DEFAULT_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_MAX_REUSE_COUNT: usize = 100_000;
+const DEFAULT_MAX_REUSE_COUNT: usize = 1_024;
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
 /// Configuration for a single compiled fast HTTP component.
