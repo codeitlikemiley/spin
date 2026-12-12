@@ -179,7 +179,7 @@ bench_native_redis_trigger() {
   run_pin "$LOAD_CPUS" python3 - <<'PY2'
 import socket, time
 
-N = 10000
+N = 100000
 s = socket.create_connection(("127.0.0.1", 56379))
 
 def cmd(*args):
@@ -247,7 +247,7 @@ bench_redis_trigger() {
   run_pin "$LOAD_CPUS" python3 - <<'PY'
 import socket, time
 
-N = 10000
+N = 100000
 s = socket.create_connection(("127.0.0.1", 56379))
 
 def cmd(*args):
