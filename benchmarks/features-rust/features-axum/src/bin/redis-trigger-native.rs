@@ -1,5 +1,7 @@
 use futures_util::StreamExt as _;
 use redis::AsyncCommands as _;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 fn main() {
     let workers: usize = std::env::var("WORKERS")
@@ -27,10 +29,21 @@ async fn async_main() {
         .expect("redis pubsub connection");
     let mut pubsub = pubsub_conn;
     pubsub.subscribe("bench:trigger").await.expect("subscribe");
+    let max_concurrency = std::env::var("NATIVE_REDIS_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let semaphore = Arc::new(Semaphore::new(max_concurrency));
     let mut messages = pubsub.into_on_message();
     while let Some(_msg) = messages.next().await {
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
         let mut conn = conn.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _: redis::RedisResult<usize> = conn.incr("bench:redis_trigger_count", 1).await;
         });
     }
