@@ -20,6 +20,8 @@ const MAX_INSTANCE_REUSE_COUNT_ENV: &str = "SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT"
 const MAX_IDLE_ACTORS_ENV: &str = "SPIN_REDIS_MAX_IDLE_ACTORS";
 const ACTOR_IDLE_TIMEOUT_SECS_ENV: &str = "SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS";
 const WASMTIME_INSTANCE_COUNT_ENV: &str = "SPIN_WASMTIME_INSTANCE_COUNT";
+const TOTAL_MEMORIES_ENV: &str = "SPIN_WASMTIME_TOTAL_MEMORIES";
+const TOTAL_TABLES_ENV: &str = "SPIN_WASMTIME_TOTAL_TABLES";
 const DEFAULT_POOL_INSTANCE_LIMIT: usize = 1_000;
 const MIN_DEFAULT_CONCURRENCY: usize = 16;
 const MAX_DEFAULT_CONCURRENCY: usize = 64;
@@ -109,15 +111,58 @@ fn reusable_actor_result(result: &anyhow::Result<()>, uses: usize, max_reuse_cou
     result.is_ok() && uses < max_reuse_count
 }
 
-fn concurrency_limits() -> (usize, usize) {
+fn concurrency_limits<F: RuntimeFactors>(
+    app: &TriggerApp<RedisTrigger, F>,
+    subscribers: &HashMap<String, ChannelComponents>,
+) -> anyhow::Result<(usize, usize)> {
     let concurrency_val = std::env::var(MAX_CONCURRENCY_ENV).ok();
     let wasmtime_instance_count = std::env::var(WASMTIME_INSTANCE_COUNT_ENV).ok();
     let max_instance_count = std::env::var(MAX_INSTANCE_COUNT_ENV).ok();
-    parse_max_concurrency(
+    let (concurrency, mut limit) = parse_max_concurrency(
         concurrency_val.as_deref(),
         wasmtime_instance_count.as_deref(),
         max_instance_count.as_deref(),
-    )
+    );
+    if app.engine().as_ref().pooling_allocator_metrics().is_some() {
+        // Spin core defaults both budgets from SPIN_MAX_INSTANCE_COUNT, not
+        // SPIN_WASMTIME_INSTANCE_COUNT. Each slot must fit any Redis handler.
+        let base = parse_positive_usize(
+            max_instance_count.as_deref(),
+            MAX_INSTANCE_COUNT_ENV,
+            DEFAULT_POOL_INSTANCE_LIMIT,
+        );
+        let memories = std::env::var(TOTAL_MEMORIES_ENV)
+            .ok()
+            .map_or(base, |s| s.parse().expect("validated by Spin core"));
+        let tables = std::env::var(TOTAL_TABLES_ENV)
+            .ok()
+            .map_or(base.saturating_mul(2), |s| {
+                s.parse().expect("validated by Spin core")
+            });
+        for id in subscribers
+            .values()
+            .flat_map(|channels| channels.values().flatten())
+        {
+            let Some(resources) = app.get_component(id)?.resources_required() else {
+                // Imported core modules have no static resource count.
+                limit = 1;
+                continue;
+            };
+            for (total, required, name) in [
+                (memories, resources.num_memories, TOTAL_MEMORIES_ENV),
+                (tables, resources.num_tables, TOTAL_TABLES_ENV),
+            ] {
+                if let Some(count) = total.checked_div(required as usize) {
+                    anyhow::ensure!(
+                        count > 0,
+                        "Redis component {id:?} needs {required} slots but {name}={total}"
+                    );
+                    limit = limit.min(count);
+                }
+            }
+        }
+    }
+    Ok((concurrency.min(limit), limit))
 }
 
 /// Redis trigger.
@@ -220,7 +265,8 @@ impl<F: RuntimeFactors> Trigger<F> for RedisTrigger {
         // Dispatch permits cover active handlers. Store slots cover both active
         // handlers and idle guests across all Redis servers.
         let trigger_app = Arc::new(trigger_app);
-        let (concurrency, store_limit) = concurrency_limits();
+        let (concurrency, store_limit) =
+            concurrency_limits(&trigger_app, &server_channel_components)?;
         let stores = StorePool::new(store_limit, max_idle_actors(), actor_idle_timeout());
         let semaphore = Arc::new(Semaphore::new(concurrency));
         let mut subscriber_tasks = Vec::new();

@@ -176,6 +176,7 @@ bench_redis_trigger() {
   local pid
   python3 "$DIR/redis_bench.py" --check-empty
   local -a trigger_env=(env -u SPIN_WASMTIME_INSTANCE_COUNT -u SPIN_MAX_INSTANCE_COUNT
+    -u SPIN_WASMTIME_TOTAL_MEMORIES -u SPIN_WASMTIME_TOTAL_TABLES
     -u SPIN_REDIS_MAX_CONCURRENCY -u SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT
     -u SPIN_REDIS_MAX_IDLE_ACTORS -u SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS)
   if [ -n "$max_conc" ]; then
