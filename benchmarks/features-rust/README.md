@@ -16,7 +16,9 @@ Reproducible before/after benchmark suite covering Spin's core capabilities:
 ./benchmarks/features-rust/run.sh
 ```
 
-Requires Docker (for Postgres 16, MySQL 8.4, Redis 7), `oha`, and `cargo build --release --bin spin`.
+Requires Docker (for Postgres 16, MySQL 8.4, Redis 7), Python 3, `curl`, `oha` with JSON output and `-w`, and `cargo build --release --bin spin`.
+
+Both scripts stop on unready routes, incomplete measurements, transport errors or non-200 responses, including during warmup. Set `DURATION` and `WARMUP` in `ms`, `s`, `m` or `h` (or `WARMUP=0`). Redis requires an unused `bench:trigger` channel, exactly one subscriber per publish and exact counter completion within 60 seconds of publishing each batch. Run `python3 -B benchmarks/features-rust/test_benchmarks.py` to test these checks without starting services.
 
 ## Current Optimized Results (this PR)
 
@@ -76,7 +78,7 @@ Measurement-supported changes in this round include:
 - Fast WASIp3 HTTP actor reuse raised the valid no-op floor from roughly **129k** to **145k req/s** before subsequent noise-sensitive runs.
 - PostgreSQL uses upstream's safe `RecyclingMethod::Clean` by default; these benchmark numbers enable the explicit `SPIN_OUTBOUND_PG_FAST_RECYCLING=1` opt-in. MySQL uses upstream's safe reset-on-recycle behavior by default; these benchmark numbers use the component's explicit `?reset_connection=false` URL opt-out and retain surge pool connections for 60s. The controlled MySQL route improved from ~**18.5k** to ~**30.5k req/s**, matching the native MySQL baseline.
 - Redis trigger actors are reused instead of instantiated per message; exact-count validation processed exactly 10,000/10,000 messages, and throughput improved from ~**20k** to the ~**55–75k msg/s** range depending on concurrency and sample size.
-- Redis actor result channels are reused, improving controlled 100k-message runs from ~**68–69k** to ~**74–75k msg/s** in the earlier validation run.
+- Redis handlers run in the message's consumer span. Reusable WASIp3 stores share a live-store budget across components and subscribers, separate from the active message limit.
 - Fast-path Redis connections are now cached per share-nothing worker rather than funneled into one cross-core multiplexed connection. Controlled route measurements improved from ~**63–66k** to ~**81–82k req/s**; the integrated full-suite result was **74.3k req/s** under competing benchmark load.
 - WIT stream production batches currently available rows/items instead of forcing one host interaction per row.
 

@@ -24,7 +24,11 @@ run_pin() {
   fi
 }
 
+active_pid=""
 cleanup() {
+  if [[ -n "$active_pid" ]]; then
+    kill -TERM -- "-$active_pid" 2>/dev/null || true
+  fi
   jobs -p | xargs -r kill 2>/dev/null || true
   rm -rf "$LOG_DIR"
 }
@@ -53,25 +57,13 @@ probe_one() {
   fi
   local pid=$!
   local url="http://127.0.0.1:$port/$route"
-  local ready=0
-  for _ in $(seq 1 100); do
-    if curl -sf "$url" >/dev/null 2>&1; then
-      ready=1
-      break
-    fi
-    sleep 0.1
-  done
-  if [ "$ready" != 1 ]; then
-    echo "--- $name ($url) --- not ready"
-    sed -n '1,20p' "$LOG_DIR/$name.log"
-  else
-    echo "--- $name ($url) ---"
-    if [ "$WARMUP" != "0" ] && [ "$WARMUP" != "0s" ]; then
-      run_pin "$LOAD_CPUS" oha -z "$WARMUP" -c "$CONCURRENCY" --no-tui "$url" >/dev/null 2>&1 || true
-    fi
-    run_pin "$LOAD_CPUS" oha -z "$DURATION" -c "$CONCURRENCY" --no-tui "$url" | grep -E "Requests/sec:|50\.00%|99\.00%|\[200\]" || true
+  active_pid="$pid"
+  echo "--- $name ($url) ---"
+  if ! run_pin "$LOAD_CPUS" python3 "$DIR/http_bench.py" "$url" "$WARMUP" "$DURATION" "$CONCURRENCY"; then
+    sed -n '1,20p' "$LOG_DIR/$name.log" >&2
+    return 1
   fi
-
+  kill -0 "$pid"
   kill -TERM -- "-$pid" 2>/dev/null || true
   pkill -P "$pid" 2>/dev/null || true
   kill "$pid" 2>/dev/null || true
@@ -85,6 +77,7 @@ probe_one() {
     pgrep -g "$pid" >/dev/null 2>&1 || break
     sleep 0.1
   done
+  active_pid=""
   sleep 0.2
 }
 
