@@ -156,14 +156,14 @@ bench_spin_mode "Fast Spin (Current Main)" 0 62120
 
 bench_native_redis_trigger() {
   echo ""
-  echo "================ Native Rust Redis Trigger ================"
+  echo "================ Native Rust Redis Trigger (64 in flight) ================"
   local pid
   python3 "$DIR/redis_bench.py" --check-empty
   pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/native_redis_trigger.log" \
-    env WORKERS=4 REDIS_URL="redis://127.0.0.1:56379" \
+    env WORKERS=4 NATIVE_REDIS_MAX_CONCURRENCY=64 REDIS_URL="redis://127.0.0.1:56379" \
       "$DIR/features-axum/target/release/redis-trigger-native")
   SERVER_PIDS+=("$pid")
-  run_pin "$LOAD_CPUS" python3 "$DIR/redis_bench.py" "Native Redis Trigger"
+  run_pin "$LOAD_CPUS" python3 "$DIR/redis_bench.py" "Native Redis Trigger (64 in flight)"
   kill -0 "$pid"
   stop_process_group "$pid"
 }
@@ -175,14 +175,14 @@ bench_redis_trigger() {
   echo "================ $mode_name (Redis Trigger) ================"
   local pid
   python3 "$DIR/redis_bench.py" --check-empty
+  local -a trigger_env=(env -u SPIN_WASMTIME_INSTANCE_COUNT -u SPIN_MAX_INSTANCE_COUNT
+    -u SPIN_REDIS_MAX_CONCURRENCY -u SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT
+    -u SPIN_REDIS_MAX_IDLE_ACTORS -u SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS)
   if [ -n "$max_conc" ]; then
-    pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/spin_redis_trigger_${max_conc}.log" \
-      env SPIN_REDIS_MAX_CONCURRENCY="$max_conc" "$SPIN_BIN" up \
-        -f "$DIR/manifests/redis-trigger/spin.toml")
-  else
-    pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/spin_redis_trigger_default.log" \
-      "$SPIN_BIN" up -f "$DIR/manifests/redis-trigger/spin.toml")
+    trigger_env+=("SPIN_REDIS_MAX_CONCURRENCY=$max_conc")
   fi
+  pid=$(start_pinned "$SERVER_CPUS" "$LOG_DIR/spin_redis_trigger_${max_conc:-default}.log" \
+    "${trigger_env[@]}" "$SPIN_BIN" up -f "$DIR/manifests/redis-trigger/spin.toml")
   SERVER_PIDS+=("$pid")
   run_pin "$LOAD_CPUS" python3 "$DIR/redis_bench.py" "$mode_name"
   kill -0 "$pid"
@@ -190,6 +190,7 @@ bench_redis_trigger() {
 }
 
 bench_native_redis_trigger
+bench_redis_trigger "Spin Redis Trigger (64 in flight)" 64
 bench_redis_trigger "Serial Redis Trigger (SPIN_REDIS_MAX_CONCURRENCY=1)" 1
 bench_redis_trigger "Concurrent Redis Trigger (Default)" ""
 

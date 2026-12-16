@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use futures::{FutureExt, StreamExt, TryFutureExt};
+use futures::{FutureExt, StreamExt};
 use redis::{Client, Msg};
 use serde::Deserialize;
 use spin_factor_variables::VariablesFactor;
@@ -350,10 +350,10 @@ impl<F: RuntimeFactors> Subscriber<F> {
                 .await
                 .expect("concurrency semaphore is never closed");
             let subscriber = Arc::clone(&subscriber);
-            let server_addr = server_addr.clone();
             in_flight.spawn(async move {
                 let _permit = permit;
                 if let Err(err) = subscriber.handle_message(msg, needed).await {
+                    let server_addr = subscriber.client.get_connection_info().addr();
                     tracing::error!("Error handling message from {server_addr}: {err}");
                 }
             });
@@ -378,16 +378,19 @@ impl<F: RuntimeFactors> Subscriber<F> {
             anyhow::bail!("message from unexpected channel {channel:?}");
         };
 
+        let dispatch = async |component_id: &str| {
+            tracing::trace!("Executing Redis component {component_id}");
+            if let Err(err) = self.dispatch_handler(&msg, component_id).await {
+                tracing::error!(%channel, %component_id, "Redis handler failed: {err:#}");
+            }
+        };
         let chunk_size = max_parallel_components.max(1);
         for chunk in component_ids.chunks(chunk_size) {
-            let dispatch_futures = chunk.iter().map(|component_id| {
-                tracing::trace!("Executing Redis component {component_id}");
-                self.dispatch_handler(&msg, component_id)
-                    .inspect_err(move |err| {
-                        tracing::error!(%channel, %component_id, "Redis handler failed: {err:#}");
-                    })
-            });
-            futures::future::join_all(dispatch_futures).await;
+            if let [component_id] = chunk {
+                dispatch(component_id).await;
+            } else {
+                futures::future::join_all(chunk.iter().map(|id| dispatch(id))).await;
+            }
         }
 
         Ok(())
@@ -405,7 +408,7 @@ impl<F: RuntimeFactors> Subscriber<F> {
             format!("no pre-resolved Redis handler for component {component_id:?}")
         })?;
 
-        let mut slot = self.stores.checkout(handler_type).await?;
+        let mut slot = self.stores.checkout(handler_type).await;
         let payload = msg.get_payload_bytes().to_vec();
         let mut actor = match slot.value.take() {
             Some(actor) => actor,
@@ -437,7 +440,7 @@ impl<F: RuntimeFactors> Subscriber<F> {
         let result = actor.handle(payload, self.stores.timeout).await;
         if reusable_actor_result(&result, actor.uses, self.max_reuse_count) {
             slot.value = Some(actor);
-            self.stores.checkin(handler_type.clone(), slot).await;
+            self.stores.checkin(handler_type.clone(), slot);
         }
         result
     }

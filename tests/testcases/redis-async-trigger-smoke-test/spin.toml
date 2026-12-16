@@ -17,6 +17,14 @@ component = "hello"
 channel = "other-channel"
 component = "other"
 
+[[trigger.redis]]
+channel = "shared"
+component = "hello"
+
+[[trigger.redis]]
+channel = "shared"
+component = "other"
+
 [component.other]
 source = "%{source=redis-async-trigger-smoke-test}"
 key_value_stores = ["default"]

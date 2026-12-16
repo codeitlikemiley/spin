@@ -34,15 +34,19 @@ Measured on Linux with 4 server vCPUs (`0-3`) and 4 load-generator vCPUs (`4-7`)
 | Outbound Redis (`GET /redis`) | 155.0k req/s | **74.3k req/s** | 47.9% | 42.9x | 0.89ms / 1.60ms |
 | Outbound HTTP (`GET /outbound-http`) | 108.3k req/s | **44.6k req/s** | 41.2% | 24.7x | 1.36ms / 2.21ms |
 
-Redis trigger throughput is measured separately with 100,000 pipelined `PUBLISH` messages and a handler that performs one Redis `INCR` per message. The native baseline is bounded to 64 concurrent increments (`NATIVE_REDIS_MAX_CONCURRENCY`, default 64):
+### Redis trigger: matched native comparison
 
-| Redis trigger | Throughput | Native parity |
-|---|---:|---:|
-| Native Rust, bounded concurrency 64 | 229.2k msg/s | 100% |
-| Fast Spin WASIp3 actors, default concurrency | **57.4k msg/s** | **25.0%** |
-| Fast Spin WASIp3 actor, `SPIN_REDIS_MAX_CONCURRENCY=1` | 9.3k msg/s | serialization control |
+`run.sh` explicitly sets both `NATIVE_REDIS_MAX_CONCURRENCY` and `SPIN_REDIS_MAX_CONCURRENCY` to 64 for the comparison. It clears instance-count overrides for the fixed Spin runs so they cannot silently clamp concurrency. Serial and default Spin runs are controls, not the native comparison. On four CPUs Spin normally defaults to 16 in flight.
 
-The trigger measurement is much more sensitive to Redis pipelining and actor warmup than the HTTP measurements; use the same 100k-message harness for comparisons rather than mixing it with older 10k-message runs.
+Median messages/s over six interleaved rounds per configuration on Linux, server CPUs 0–3 and publisher CPUs 4–7, Redis 7 in Docker. Each run warmed up with 100 messages, then verified exactly 100,000 increments from 100,000 pipelined publishes. The WASIp3 guest opens a Redis handle and increments once per message, with the default 128-use actor lifetime. These results are separate from the HTTP measurements above.
+
+| In flight | Server allocator | Native Rust | Spin before ([fb1a4510](https://github.com/codeitlikemiley/spin/commit/fb1a451059a3aa966dca467ad57637af49908cdf)) | Spin after | After / native |
+|---:|---|---:|---:|---:|---:|
+| 64 | System | 180,141 | 25,817 | 57,116 | 31.7% |
+| 64 | jemalloc 5.2.1 | 198,874 | 27,669 | 68,280 | 34.3% |
+| 16 | System | 94,003 | 28,201 | 51,697 | 55.0% |
+
+For the additional 16-in-flight case, set both concurrency variables to 16 when launching the servers directly. For the allocator experiment, preload jemalloc only for the native and Spin servers, not the publisher or Redis. Neither the allocator nor the trigger defaults changed. Compare results on the same machine and in the same run series; the earlier 57.4k default-concurrency result was not measured at matched concurrency.
 
 ## Fixed-Cost and Capability-Open Probes
 

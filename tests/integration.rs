@@ -422,9 +422,19 @@ mod integration_tests {
 
     #[test]
     #[cfg(feature = "extern-dependencies-tests")]
-    #[allow(dependency_on_unit_never_type_fallback)]
-    /// Test that basic redis trigger support works
     fn redis_async_trigger_smoke_test() -> anyhow::Result<()> {
+        run_redis_async_trigger(1)
+    }
+
+    #[test]
+    #[cfg(feature = "extern-dependencies-tests")]
+    fn redis_async_trigger_parallel_fan_out() -> anyhow::Result<()> {
+        run_redis_async_trigger(2)
+    }
+
+    #[cfg(feature = "extern-dependencies-tests")]
+    #[allow(dependency_on_unit_never_type_fallback)]
+    fn run_redis_async_trigger(slots: usize) -> anyhow::Result<()> {
         use anyhow::Context;
         use redis::Commands;
         crate::testcases::run_test_inited(
@@ -435,8 +445,9 @@ mod integration_tests {
                 app_type: SpinAppType::Redis,
             },
             ServicesConfig::new(vec!["redis"])?,
-            |env| {
-                env.set_env_var("SPIN_WASMTIME_INSTANCE_COUNT", "1".to_string());
+            move |env| {
+                env.set_env_var("SPIN_WASMTIME_INSTANCE_COUNT", slots.to_string());
+                env.set_env_var("SPIN_REDIS_MAX_CONCURRENCY", slots.to_string());
                 env.set_env_var("SPIN_WASMTIME_POOLING", "1".to_string());
                 env.set_env_var("SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS", "1".to_string());
                 Ok(())
@@ -456,6 +467,7 @@ mod integration_tests {
                     ("my-channel", "hello", "third"),
                     ("my-channel", "hello", "spin-after-return"),
                     ("other-channel", "other", "after-timeout"),
+                    ("shared", "hello", "fan-out"),
                 ] {
                     let subscribers = redis
                         .publish::<_, _, usize>(channel, msg)
@@ -472,6 +484,15 @@ mod integration_tests {
                         5
                     );
                 }
+                assert_eventually!(
+                    {
+                        env.read_file(".spin/logs/other_stdout.txt")
+                            .is_ok_and(|logs| {
+                                String::from_utf8_lossy(&logs).contains("Got message: 'fan-out'")
+                            })
+                    },
+                    5
+                );
                 Ok(())
             },
         )?;
