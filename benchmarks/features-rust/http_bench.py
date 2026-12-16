@@ -12,7 +12,10 @@ def seconds(duration):
     match = re.fullmatch(r"(\d+(?:\.\d+)?)(ms|s|m|h)", duration)
     if not match:
         raise ValueError(f"expected duration in ms, s, m or h, got {duration!r}")
-    return float(match[1]) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[match[2]]
+    value = float(match[1]) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[match[2]]
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("expected a positive finite duration")
+    return value
 
 
 def validate(report, duration):
@@ -26,9 +29,10 @@ def validate(report, duration):
     rate = summary["requestsPerSec"]
     latency = report["latencyPercentiles"]
     p50, p99 = latency["p50"], latency["p99"]
-    if (not all(math.isfinite(x) for x in (total, rate, p50, p99))
+    if (not all(type(x) in (int, float) and math.isfinite(x)
+                for x in (total, rate, p50, p99, summary["successRate"]))
             or total < duration * 0.99 or rate <= 0 or not 0 <= p50 <= p99
-            or not math.isclose(rate * total, codes["200"], rel_tol=0.001)):
+            or not math.isclose(rate * total, codes["200"], rel_tol=0, abs_tol=0.5)):
         raise ValueError(f"incomplete HTTP run: {summary}")
     return (f"Requests/sec: {rate:.2f}  50.00%: {1000*p50:.3f} ms  "
             f"99.00%: {1000*p99:.3f} ms  [200] {codes['200']}")

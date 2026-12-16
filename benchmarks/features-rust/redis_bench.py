@@ -74,7 +74,10 @@ def run(sock, stream, label):
             received = reply(stream)
             if received != 1:
                 raise RuntimeError(f"{phase} PUBLISH {i}: {received} subscribers, expected 1")
-        wait_for(lambda: int(command("GET", KEY)), n, 60, phase)
+        remaining = 60 - (time.monotonic() - start)
+        if remaining <= 0:
+            raise TimeoutError(f"{phase}: publishing exceeded 60 seconds")
+        wait_for(lambda: int(command("GET", KEY)), n, remaining, phase)
         return time.monotonic() - start
 
     burst(100, "warmup")

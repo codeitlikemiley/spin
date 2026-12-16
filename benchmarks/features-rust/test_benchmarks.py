@@ -26,6 +26,10 @@ class HttpTests(unittest.TestCase):
             {"statusCodeDistribution": {}},
             {"errorDistribution": {"timeout": 1}},
             {"summary": {"total": 1, "requestsPerSec": 100, "successRate": 1}},
+            {"summary": {"total": 5, "requestsPerSec": 20, "successRate": False}},
+            {"summary": {"total": 5, "requestsPerSec": 20, "successRate": True}},
+            {"summary": {"total": 5, "requestsPerSec": 2000, "successRate": 1},
+             "statusCodeDistribution": {"200": 9999}},
         ]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 http_bench.validate({**report(), **bad}, 5)
@@ -63,6 +67,12 @@ class RedisTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "warmup"):
             redis_bench.run(sock, io.BytesIO(replies), "test")
         self.assertEqual(sock.sendall.call_count, 4)
+
+    def test_publishing_counts_toward_deadline(self):
+        replies = self.subscribed + self.reset + b":1\r\n" * 100
+        with patch("redis_bench.time.monotonic", side_effect=[0, 0, 1, 62]):
+            with self.assertRaisesRegex(TimeoutError, "publishing"):
+                redis_bench.run(Mock(), io.BytesIO(replies), "test")
 
     def test_timeout_and_overcount(self):
         for target in (1, 100, 100_000):
