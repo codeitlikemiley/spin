@@ -1,11 +1,26 @@
 import io
 import json
+from pathlib import Path
 import subprocess
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
 import http_bench
 import redis_bench
+
+
+class SessionTests(unittest.TestCase):
+    def test_server_leads_its_own_group_without_setsid_utility(self):
+        launcher = Path(__file__).with_name("start_session.py")
+        with subprocess.Popen(
+            [sys.executable, launcher, sys.executable, "-c",
+             "import os; print(os.getpid(), os.getpgrp(), os.getsid(0))"],
+            env={"PATH": ""}, stdout=subprocess.PIPE, text=True,
+        ) as server:
+            output, _ = server.communicate(timeout=5)
+            self.assertEqual(server.returncode, 0)
+            self.assertEqual(output.split(), [str(server.pid)] * 3)
 
 
 def report():

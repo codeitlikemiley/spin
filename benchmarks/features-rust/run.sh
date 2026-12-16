@@ -27,9 +27,9 @@ start_pinned() {
   local log="$2"
   shift 2
   if command -v taskset >/dev/null 2>&1; then
-    setsid taskset -c "$cpus" "$@" >"$log" 2>&1 &
+    python3 "$DIR/start_session.py" taskset -c "$cpus" "$@" >"$log" 2>&1 &
   else
-    setsid "$@" >"$log" 2>&1 &
+    python3 "$DIR/start_session.py" "$@" >"$log" 2>&1 &
   fi
   echo $!
 }
