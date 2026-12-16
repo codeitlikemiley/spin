@@ -19,7 +19,7 @@ pub(super) struct StorePool<K, T> {
 pub(super) struct Slot<T> {
     // Field order matters: release Wasmtime resources before returning the permit.
     pub value: Option<T>,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 }
 
 struct Entry<K, T> {
@@ -71,6 +71,9 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
                     && idle.entries[index].since.elapsed() < self.timeout
                 {
                     let entry = idle.entries.remove(index).unwrap();
+                    // A matching actor may have returned during eviction. Make
+                    // its removal and release of the spare permit atomic.
+                    drop(reserved);
                     drop(idle);
                     return entry.slot;
                 }
@@ -82,28 +85,23 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
                         .entries
                         .front()
                         .is_some_and(|e| e.since.elapsed() >= self.timeout);
-                    if !expired {
-                        if let Some(slot) = reserved {
-                            return slot;
-                        }
-                        if let Ok(permit) = self.slots.clone().try_acquire_owned() {
-                            return Slot {
-                                value: None,
-                                _permit: permit,
-                            };
-                        }
+                    if !expired
+                        && let Some(permit) = reserved
+                            .take()
+                            .or_else(|| self.slots.clone().try_acquire_owned().ok())
+                    {
+                        return Slot {
+                            value: None,
+                            permit,
+                        };
                     }
-                    if let Some(mut entry) = idle.detach_oldest() {
+                    if let Some(entry) = idle.detach_oldest() {
                         drop(idle);
                         // Keep the first evicted slot across cleanup. Otherwise
                         // a competing checkout can steal it before we retry.
-                        if reserved.is_none() {
-                            entry.slot.value = None;
-                            reserved = Some(entry.slot);
-                            self.finish_retirement();
-                        } else {
-                            self.retire(entry);
-                        }
+                        drop(entry.slot.value);
+                        reserved = reserved.or(Some(entry.slot.permit));
+                        self.finish_retirement();
                         continue;
                     }
                 }
@@ -295,6 +293,55 @@ mod tests {
         first.value = Some(memory.clone().try_acquire_owned().unwrap());
         assert!(competitor.slot.lock().unwrap().is_some());
         assert_eq!(memory.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn reuse_during_eviction_releases_the_redundant_permit() {
+        use futures::FutureExt;
+        use std::task::{Context, Wake, Waker};
+
+        struct Actor(Option<Box<dyn FnOnce() + Send>>);
+        impl Drop for Actor {
+            fn drop(&mut self) {
+                if let Some(checkin) = self.0.take() {
+                    checkin();
+                }
+            }
+        }
+
+        let pool = StorePool::new(2, 2, Duration::from_secs(60));
+        let a = Arc::new("a");
+        let b = Arc::new("b");
+        let mut active = pool.checkout(&a).await;
+        active.value = Some(Actor(None));
+        let mut idle = pool.checkout(&b).await;
+        idle.value = Some(Actor(Some(Box::new({
+            let pool = pool.clone();
+            let a = a.clone();
+            move || pool.checkin(a, active)
+        }))));
+        pool.checkin(b, idle);
+
+        // Observe the exact instant the semaphore releases the spare permit.
+        struct Probe(Arc<StorePool<&'static str, Actor>>);
+        impl Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                assert!(self.0.idle.try_lock().is_err());
+            }
+        }
+        let waker = Waker::from(Arc::new(Probe(pool.clone())));
+        let mut probe = Box::pin(pool.slots.acquire());
+        assert!(
+            probe
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let reused = pool.checkout(&a).await;
+        assert!(reused.value.is_some());
+        drop(probe.now_or_never().unwrap().unwrap());
+        let fresh = pool.checkout(&Arc::new("c")).now_or_never().unwrap();
+        assert!(fresh.value.is_none());
     }
 
     #[tokio::test]
