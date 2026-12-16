@@ -31,6 +31,15 @@ struct Entry<K, T> {
 struct Idle<K, T> {
     entries: VecDeque<Entry<K, T>>,
     reaping: bool,
+    retiring: usize,
+}
+
+impl<K, T> Idle<K, T> {
+    fn detach_oldest(&mut self) -> Option<Entry<K, T>> {
+        let entry = self.entries.pop_front()?;
+        self.retiring += 1;
+        Some(entry)
+    }
 }
 
 impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
@@ -41,6 +50,7 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
             idle: Mutex::new(Idle {
                 entries: VecDeque::new(),
                 reaping: false,
+                retiring: 0,
             }),
             capacity,
             timeout,
@@ -56,31 +66,34 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
                     .entries
                     .iter()
                     .rposition(|e| Arc::ptr_eq(&e.handler, handler));
-                if let Some(index) = matching {
+                if let Some(index) = matching
+                    && idle.entries[index].since.elapsed() < self.timeout
+                {
                     let entry = idle.entries.remove(index).unwrap();
                     drop(idle);
-                    let mut slot = entry.slot;
-                    if entry.since.elapsed() >= self.timeout {
-                        slot.value = None;
+                    return entry.slot;
+                }
+                // Wasmtime may have fewer memories than store slots. A spare
+                // slot isn't enough while detached stores still own memory.
+                if idle.retiring == 0 {
+                    // Check-in order puts all expired entries at the front.
+                    let expired = idle
+                        .entries
+                        .front()
+                        .is_some_and(|e| e.since.elapsed() >= self.timeout);
+                    if !expired && let Ok(permit) = self.slots.clone().try_acquire_owned() {
+                        return Slot {
+                            value: None,
+                            _permit: permit,
+                        };
                     }
-                    return slot;
+                    if let Some(entry) = idle.detach_oldest() {
+                        drop(idle);
+                        self.retire(entry);
+                        continue;
+                    }
                 }
-                // Subscribe before probing: retirement can finish concurrently.
-                let retired = self.retired.notified();
-                if let Ok(permit) = self.slots.clone().try_acquire_owned() {
-                    return Slot {
-                        value: None,
-                        _permit: permit,
-                    };
-                }
-                if let Some(mut oldest) = idle.entries.pop_front() {
-                    drop(idle);
-                    oldest.slot.value = None;
-                    return oldest.slot;
-                }
-                // Dispatch concurrency never exceeds the slot limit. The only
-                // missing slots are being destroyed outside this lock.
-                retired
+                self.retired.notified()
             };
             retired.await;
         }
@@ -89,7 +102,7 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
     pub fn checkin(self: &Arc<Self>, handler: Arc<K>, slot: Slot<T>) {
         let mut idle = self.idle.lock().unwrap();
         let evicted = if idle.entries.len() >= self.capacity {
-            idle.entries.pop_front()
+            idle.detach_oldest()
         } else {
             None
         };
@@ -130,7 +143,7 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
                 }
                 Some(t) if t > Instant::now() => return Some(t),
                 Some(_) => {
-                    let entry = idle.entries.pop_front().unwrap();
+                    let entry = idle.detach_oldest().unwrap();
                     drop(idle);
                     self.retire(entry);
                 }
@@ -140,7 +153,12 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
 
     fn retire(&self, entry: Entry<K, T>) {
         drop(entry);
-        self.retired.notify_waiters();
+        let mut idle = self.idle.lock().unwrap();
+        idle.retiring -= 1;
+        if idle.retiring == 0 {
+            drop(idle);
+            self.retired.notify_waiters();
+        }
     }
 }
 
@@ -149,6 +167,69 @@ mod tests {
     use super::*;
     use tokio::time::advance;
 
+    #[tokio::test(start_paused = true)]
+    async fn fresh_checkout_releases_expired_memory_before_reaper_runs() {
+        let pool = StorePool::new(2, 2, Duration::from_secs(1));
+        let memory = Arc::new(Semaphore::new(1));
+        let a = Arc::new("a");
+        let mut slot = pool.checkout(&a).await;
+        slot.value = Some(memory.clone().try_acquire_owned().unwrap());
+        // Simulate a scheduled reaper that hasn't had a chance to run.
+        pool.idle.lock().unwrap().reaping = true;
+        pool.checkin(a, slot);
+        advance(pool.timeout).await;
+        assert_eq!(pool.slots.available_permits(), 1);
+        assert_eq!(memory.available_permits(), 0);
+
+        let mut fresh = pool.checkout(&Arc::new("b")).await;
+        assert!(fresh.value.is_none());
+        fresh.value = Some(memory.try_acquire_owned().unwrap());
+    }
+
+    #[tokio::test]
+    async fn fresh_checkout_waits_for_memory_already_being_reaped() {
+        use std::sync::mpsc;
+
+        struct SlowStore {
+            _memory: OwnedSemaphorePermit,
+            started: mpsc::Sender<()>,
+            resume: mpsc::Receiver<()>,
+        }
+        impl Drop for SlowStore {
+            fn drop(&mut self) {
+                self.started.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+
+        let pool = StorePool::new(2, 2, Duration::ZERO);
+        let memory = Arc::new(Semaphore::new(1));
+        let (started, dropping) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let a = Arc::new("a");
+        let mut slot = pool.checkout(&a).await;
+        slot.value = Some(SlowStore {
+            _memory: memory.clone().try_acquire_owned().unwrap(),
+            started,
+            resume,
+        });
+        pool.idle.lock().unwrap().reaping = true;
+        pool.checkin(a, slot);
+        let reaper = std::thread::spawn({
+            let pool = pool.clone();
+            move || pool.reap()
+        });
+        dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+        let b = Arc::new("b");
+        let mut checkout = std::pin::pin!(pool.checkout(&b));
+        let waiting = futures::poll!(&mut checkout).is_pending();
+        release.send(()).unwrap();
+        reaper.join().unwrap();
+        assert!(waiting);
+        assert!(checkout.await.value.is_none());
+        assert!(memory.try_acquire_owned().is_ok());
+    }
+
     #[tokio::test]
     async fn checkout_waits_for_retiring_store_to_release_its_slot() {
         let pool = StorePool::new(1, 1, Duration::from_secs(60));
@@ -156,7 +237,7 @@ mod tests {
         let mut slot = pool.checkout(&handler).await;
         slot.value = Some(42);
         pool.checkin(handler.clone(), slot);
-        let retiring = pool.idle.lock().unwrap().entries.pop_front().unwrap();
+        let retiring = pool.idle.lock().unwrap().detach_oldest().unwrap();
         let mut checkout = std::pin::pin!(pool.checkout(&handler));
         assert!(futures::poll!(&mut checkout).is_pending());
         pool.retire(retiring);
