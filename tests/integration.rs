@@ -427,7 +427,7 @@ mod integration_tests {
     fn redis_async_trigger_smoke_test() -> anyhow::Result<()> {
         use anyhow::Context;
         use redis::Commands;
-        run_test(
+        crate::testcases::run_test_inited(
             "redis-async-trigger-smoke-test",
             SpinConfig {
                 binary_path: spin_binary(),
@@ -435,6 +435,10 @@ mod integration_tests {
                 app_type: SpinAppType::Redis,
             },
             ServicesConfig::new(vec!["redis"])?,
+            |env| {
+                env.set_env_var("SPIN_WASMTIME_INSTANCE_COUNT", "1".to_string());
+                Ok(())
+            },
             move |env| {
                 let redis_port = env
                     .services_mut()
@@ -443,34 +447,27 @@ mod integration_tests {
 
                 let mut redis = redis::Client::open(format!("redis://localhost:{redis_port}"))
                     .context("could not connect to redis in test")?;
-                redis
-                    .publish::<_, _, ()>("my-channel", "msg-from-test")
-                    .context("could not publish test message to redis")?;
-                assert_eventually!(
-                    {
-                        match env.read_file(".spin/logs/hello_stdout.txt") {
-                            Ok(logs) => {
-                                let logs = String::from_utf8_lossy(&logs);
-                                logs.contains("Got message: 'msg-from-test'")
-                            }
-                            Err(e)
-                                if e.downcast_ref()
-                                    .map(|e: &std::io::Error| {
-                                        e.kind() == std::io::ErrorKind::NotFound
-                                    })
-                                    .unwrap_or_default() =>
-                            {
-                                false
-                            }
-                            Err(e) => {
-                                return Err(
-                                    anyhow::anyhow!("could not read stdout file: {e}").into()
-                                );
-                            }
-                        }
-                    },
-                    2
-                );
+                for (channel, component, msg) in [
+                    ("my-channel", "hello", "first"),
+                    ("my-channel", "hello", "reused"),
+                    ("other-channel", "other", "second"),
+                    ("my-channel", "hello", "third"),
+                ] {
+                    let subscribers = redis
+                        .publish::<_, _, usize>(channel, msg)
+                        .context("could not publish test message to redis")?;
+                    assert_eq!(subscribers, 1);
+                    let path = format!(".spin/logs/{component}_stdout.txt");
+                    let expected = format!("Got message: '{msg}'");
+                    assert_eventually!(
+                        {
+                            env.read_file(&path).is_ok_and(|logs| {
+                                String::from_utf8_lossy(&logs).contains(&expected)
+                            })
+                        },
+                        5
+                    );
+                }
                 Ok(())
             },
         )?;
