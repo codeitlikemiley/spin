@@ -58,6 +58,7 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
     }
 
     pub async fn checkout(&self, handler: &Arc<K>) -> Slot<T> {
+        let mut reserved = None;
         loop {
             let retired = {
                 let mut idle = self.idle.lock().unwrap();
@@ -81,15 +82,28 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
                         .entries
                         .front()
                         .is_some_and(|e| e.since.elapsed() >= self.timeout);
-                    if !expired && let Ok(permit) = self.slots.clone().try_acquire_owned() {
-                        return Slot {
-                            value: None,
-                            _permit: permit,
-                        };
+                    if !expired {
+                        if let Some(slot) = reserved {
+                            return slot;
+                        }
+                        if let Ok(permit) = self.slots.clone().try_acquire_owned() {
+                            return Slot {
+                                value: None,
+                                _permit: permit,
+                            };
+                        }
                     }
-                    if let Some(entry) = idle.detach_oldest() {
+                    if let Some(mut entry) = idle.detach_oldest() {
                         drop(idle);
-                        self.retire(entry);
+                        // Keep the first evicted slot across cleanup. Otherwise
+                        // a competing checkout can steal it before we retry.
+                        if reserved.is_none() {
+                            entry.slot.value = None;
+                            reserved = Some(entry.slot);
+                            self.finish_retirement();
+                        } else {
+                            self.retire(entry);
+                        }
                         continue;
                     }
                 }
@@ -153,6 +167,10 @@ impl<K: Send + Sync + 'static, T: Send + 'static> StorePool<K, T> {
 
     fn retire(&self, entry: Entry<K, T>) {
         drop(entry);
+        self.finish_retirement();
+    }
+
+    fn finish_retirement(&self) {
         let mut idle = self.idle.lock().unwrap();
         idle.retiring -= 1;
         if idle.retiring == 0 {
@@ -228,6 +246,55 @@ mod tests {
         assert!(waiting);
         assert!(checkout.await.value.is_none());
         assert!(memory.try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn full_pool_eviction_reserves_the_slot_for_its_checkout() {
+        use futures::FutureExt;
+        use std::task::{Context, Wake, Waker};
+
+        struct Competitor {
+            pool: Arc<StorePool<u8, OwnedSemaphorePermit>>,
+            memory: Arc<Semaphore>,
+            slot: Mutex<Option<Slot<OwnedSemaphorePermit>>>,
+        }
+
+        impl Wake for Competitor {
+            fn wake(self: Arc<Self>) {
+                let mut slot = self.pool.checkout(&Arc::new(4)).now_or_never().unwrap();
+                slot.value = Some(self.memory.clone().try_acquire_many_owned(2).unwrap());
+                *self.slot.lock().unwrap() = Some(slot);
+            }
+        }
+
+        let pool = StorePool::new(2, 2, Duration::from_secs(60));
+        let memory = Arc::new(Semaphore::new(3));
+        for count in [1, 2] {
+            let handler = Arc::new(count as u8);
+            let mut slot = pool.checkout(&handler).await;
+            slot.value = Some(memory.clone().try_acquire_many_owned(count).unwrap());
+            pool.checkin(handler, slot);
+        }
+
+        // Run the competing checkout synchronously at the retirement wakeup,
+        // before the first checkout can retry or allocate its one memory.
+        let competitor = Arc::new(Competitor {
+            pool: pool.clone(),
+            memory: memory.clone(),
+            slot: Mutex::new(None),
+        });
+        let waker = Waker::from(competitor.clone());
+        let mut wakeup = std::pin::pin!(pool.retired.notified());
+        assert!(
+            wakeup
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let mut first = pool.checkout(&Arc::new(3)).await;
+        first.value = Some(memory.clone().try_acquire_owned().unwrap());
+        assert!(competitor.slot.lock().unwrap().is_some());
+        assert_eq!(memory.available_permits(), 0);
     }
 
     #[tokio::test]
