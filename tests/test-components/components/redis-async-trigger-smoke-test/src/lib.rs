@@ -32,6 +32,11 @@ impl exports::spin::redis::inbound_redis::Guest for Guest {
                 "Got message: '{}'",
                 from_utf8(&message).unwrap_or("<MESSAGE NOT UTF8>")
             );
+            if message == b"spin-after-return" {
+                loop {
+                    std::hint::spin_loop();
+                }
+            }
         });
         Ok(())
     }

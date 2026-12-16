@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use futures::{StreamExt, TryFutureExt};
+use futures::{FutureExt, StreamExt, TryFutureExt};
 use redis::{Client, Msg};
 use serde::Deserialize;
 use spin_factor_variables::VariablesFactor;
@@ -453,23 +453,44 @@ impl<F: RuntimeFactors> V3Actor<F> {
     async fn handle(&mut self, payload: Vec<u8>, drain_timeout: Duration) -> anyhow::Result<()> {
         self.uses += 1;
         let guest = &self.guest;
-        std::pin::pin!(self.store.as_mut().run_concurrent(async |accessor| {
-            guest
-                .call_handle_message(accessor, payload)
-                .await
-                .map_err(|e| anyhow::anyhow!("Redis handler call failed: {e}"))?
-                .context("Redis handler returned an error")?;
-            // A guest may return before its spawned work exits. Keep polling
-            // in the original consumer span, never in the next message's span.
-            tokio::time::timeout(
-                drain_timeout,
-                std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)),
-            )
+        let drained = {
+            std::pin::pin!(self.store.as_mut().run_concurrent(async |accessor| {
+                guest
+                    .call_handle_message(accessor, payload)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Redis handler call failed: {e}"))?
+                    .context("Redis handler returned an error")?;
+                Ok::<_, anyhow::Error>(
+                    std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx))
+                        .now_or_never()
+                        .is_some(),
+                )
+            }))
             .await
-            .context("Redis guest still had pending tasks after its idle timeout")
-        }))
+            .map_err(|e| anyhow::anyhow!("Redis handler run_concurrent failed: {e}"))??
+        };
+        if drained {
+            return Ok(());
+        }
+
+        // Bound only post-return work. Epochs interrupt non-yielding Wasm;
+        // the outer timer cancels a run_concurrent suspended on host I/O.
+        let deadline = std::time::Instant::now()
+            .checked_add(drain_timeout)
+            .context("Redis actor idle timeout is too large")?;
+        self.store.set_deadline(deadline);
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.store.as_mut().run_concurrent(async |accessor| {
+                std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await
+            }),
+        )
         .await
-        .map_err(|e| anyhow::anyhow!("Redis handler run_concurrent failed: {e}"))?
+        .context("Redis guest still had pending tasks after its idle timeout")?
+        .map_err(|e| anyhow::anyhow!("Redis guest drain failed: {e}"))?;
+        // Restore StoreBuilder's unbounded deadline for the next handler.
+        self.store.as_mut().set_epoch_deadline(u64::MAX / 2);
+        Ok(())
     }
 }
 

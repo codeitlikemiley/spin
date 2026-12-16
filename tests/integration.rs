@@ -438,6 +438,7 @@ mod integration_tests {
             |env| {
                 env.set_env_var("SPIN_WASMTIME_INSTANCE_COUNT", "1".to_string());
                 env.set_env_var("SPIN_WASMTIME_POOLING", "1".to_string());
+                env.set_env_var("SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS", "1".to_string());
                 Ok(())
             },
             move |env| {
@@ -453,6 +454,8 @@ mod integration_tests {
                     ("my-channel", "hello", "reused"),
                     ("other-channel", "other", "second"),
                     ("my-channel", "hello", "third"),
+                    ("my-channel", "hello", "spin-after-return"),
+                    ("other-channel", "other", "after-timeout"),
                 ] {
                     let subscribers = redis
                         .publish::<_, _, usize>(channel, msg)
