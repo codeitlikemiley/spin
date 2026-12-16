@@ -8,7 +8,7 @@ pub(super) struct StorePool<K, T> {
     slots: Arc<Semaphore>,
     idle: Mutex<Idle<K, T>>,
     capacity: usize,
-    timeout: Duration,
+    pub(super) timeout: Duration,
 }
 
 pub(super) struct Slot<T> {

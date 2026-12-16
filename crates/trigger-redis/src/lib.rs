@@ -384,7 +384,7 @@ impl<F: RuntimeFactors> Subscriber<F> {
                 tracing::trace!("Executing Redis component {component_id}");
                 self.dispatch_handler(&msg, component_id)
                     .inspect_err(move |err| {
-                        tracing::info!("Component {component_id} handler failed: {err}");
+                        tracing::error!(%channel, %component_id, "Redis handler failed: {err:#}");
                     })
             });
             futures::future::join_all(dispatch_futures).await;
@@ -434,7 +434,7 @@ impl<F: RuntimeFactors> Subscriber<F> {
         };
         // Poll Wasmtime (including host calls) inside this message's consumer
         // span. Only guest state, never a task or span, survives checkin.
-        let result = actor.handle(payload).await;
+        let result = actor.handle(payload, self.stores.timeout).await;
         if reusable_actor_result(&result, actor.uses, self.max_reuse_count) {
             slot.value = Some(actor);
             self.stores.checkin(handler_type.clone(), slot).await;
@@ -450,16 +450,26 @@ struct V3Actor<F: RuntimeFactors> {
 }
 
 impl<F: RuntimeFactors> V3Actor<F> {
-    async fn handle(&mut self, payload: Vec<u8>) -> anyhow::Result<()> {
+    async fn handle(&mut self, payload: Vec<u8>, drain_timeout: Duration) -> anyhow::Result<()> {
         self.uses += 1;
         let guest = &self.guest;
         std::pin::pin!(self.store.as_mut().run_concurrent(async |accessor| {
-            guest.call_handle_message(accessor, payload).await
+            guest
+                .call_handle_message(accessor, payload)
+                .await
+                .map_err(|e| anyhow::anyhow!("Redis handler call failed: {e}"))?
+                .context("Redis handler returned an error")?;
+            // A guest may return before its spawned work exits. Keep polling
+            // in the original consumer span, never in the next message's span.
+            tokio::time::timeout(
+                drain_timeout,
+                std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)),
+            )
+            .await
+            .context("Redis guest still had pending tasks after its idle timeout")
         }))
         .await
         .map_err(|e| anyhow::anyhow!("Redis handler run_concurrent failed: {e}"))?
-        .map_err(|e| anyhow::anyhow!("Redis handler call failed: {e}"))?
-        .context("Redis handler returned an error")
     }
 }
 

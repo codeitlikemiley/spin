@@ -437,6 +437,7 @@ mod integration_tests {
             ServicesConfig::new(vec!["redis"])?,
             |env| {
                 env.set_env_var("SPIN_WASMTIME_INSTANCE_COUNT", "1".to_string());
+                env.set_env_var("SPIN_WASMTIME_POOLING", "1".to_string());
                 Ok(())
             },
             move |env| {
