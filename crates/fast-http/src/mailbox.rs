@@ -5,6 +5,7 @@ use std::io::Write;
 use wasmtime::{Instance, Memory, Result, Store, TypedFunc};
 
 use crate::imports::{Host, addr, reason};
+use crate::reserved;
 
 // ---------------------------------------------------------------------------
 // 1. leptos_wasi `lean:mailbox` (v1 & v2)
@@ -145,12 +146,12 @@ impl LeanMailbox {
         };
         if self.version >= LEAN_VERSION_V2 {
             let mut flags = 0_u32;
-            if let Ok(hlen) = u32::try_from(headers.len())
+            if let Ok(hlen) = u32::try_from(reserved::renamed_len(headers))
                 && hlen <= self.req_headers_capacity
                 && let Some(at) = self.at.checked_add(self.req_headers_offset)
                 && let Some(dst) = range_mut(data, at, hlen)
             {
-                dst.copy_from_slice(headers);
+                reserved::copy_renaming(headers, dst);
                 if write_u32(data, self.at, LEAN_REQ_HEADERS_LEN, hlen) {
                     flags |= LEAN_FLAG_HEADERS;
                     placed.headers = true;
@@ -344,7 +345,7 @@ impl LaravelMailbox {
     ) -> Result<u16> {
         let method_code = laravel_method_code(method);
         let tlen = u32::try_from(target.len()).unwrap_or(u32::MAX);
-        let hlen = u32::try_from(headers.len()).unwrap_or(u32::MAX);
+        let hlen = u32::try_from(reserved::renamed_len(headers)).unwrap_or(u32::MAX);
         let blen = u32::try_from(body.len()).unwrap_or(u32::MAX);
 
         if tlen > self.target_cap {
@@ -375,9 +376,11 @@ impl LaravelMailbox {
             range_mut(data, target_off, tlen)
                 .ok_or_else(|| wasmtime::format_err!("laravel target out of bounds"))?
                 .copy_from_slice(target);
-            range_mut(data, headers_off, hlen)
-                .ok_or_else(|| wasmtime::format_err!("laravel headers out of bounds"))?
-                .copy_from_slice(headers);
+            reserved::copy_renaming(
+                headers,
+                range_mut(data, headers_off, hlen)
+                    .ok_or_else(|| wasmtime::format_err!("laravel headers out of bounds"))?,
+            );
             range_mut(data, body_off, blen)
                 .ok_or_else(|| wasmtime::format_err!("laravel body out of bounds"))?
                 .copy_from_slice(body);
@@ -570,4 +573,55 @@ const TOKEN_TABLE: [bool; 256] = {
 #[inline]
 pub(crate) fn is_token(byte: u8) -> bool {
     TOKEN_TABLE[byte as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A v2 mailbox at address 0 with room for `headers_capacity` bytes of request headers.
+    fn mailbox(headers_capacity: u32) -> (Vec<u8>, LeanMailbox) {
+        let mut data = vec![0; 1024];
+        assert!(write_u32(&mut data, 0, 0, LEAN_VERSION_V2));
+        assert!(write_u32(&mut data, 0, LEAN_TARGET_CAPACITY, 16));
+        assert!(write_u32(
+            &mut data,
+            0,
+            LEAN_REQ_HEADERS_CAPACITY,
+            headers_capacity
+        ));
+        assert!(write_u32(&mut data, 0, LEAN_REQ_BODY_CAPACITY, 16));
+        let mailbox = LeanMailbox::from_memory(&data, 0).unwrap();
+        (data, mailbox)
+    }
+
+    fn placed_headers(data: &[u8], mailbox: &LeanMailbox) -> Vec<u8> {
+        let len = read_u32(data, 0, LEAN_REQ_HEADERS_LEN).unwrap();
+        get_slice(data, mailbox.req_headers_offset, len)
+            .unwrap()
+            .to_vec()
+    }
+
+    const SPOOFED: &[u8] = b"Host: a\r\nSpin-Client-Addr: 6.6.6.6\r\n";
+
+    #[test]
+    fn a_mailbox_guest_never_sees_a_client_header_under_a_reserved_name() {
+        let (mut data, mailbox) = mailbox(256);
+        let placed = mailbox.put_request(&mut data, b"GET", b"/", SPOOFED, None);
+
+        assert!(placed.direct && placed.headers);
+        assert_eq!(
+            placed_headers(&data, &mailbox),
+            b"Host: a\r\nclient-provided-Spin-Client-Addr: 6.6.6.6\r\n"
+        );
+    }
+
+    #[test]
+    fn headers_that_only_fit_before_renaming_are_not_placed() {
+        let (mut data, mailbox) = mailbox(SPOOFED.len() as u32);
+        let placed = mailbox.put_request(&mut data, b"GET", b"/", SPOOFED, None);
+
+        assert!(placed.direct && !placed.headers);
+        assert!(placed_headers(&data, &mailbox).is_empty());
+    }
 }

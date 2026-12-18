@@ -48,7 +48,7 @@ Read this before relying on the fast paths. Each item is a deliberate trade for 
 - **SQLite and key-value files are converted to WAL** on first open, with `synchronous=NORMAL` and a 256 MiB memory map. Back up the `-wal` file together with the database.
 - **Shared outbound connections.** Outbound Redis commands from one component to one address share a connection; MySQL connections come from a pool.
 - **Compiled code is cached on disk** under `$XDG_CACHE_HOME` (or `~/.cache`) in `spin-fast-aot` and `spin-fast-http`, keyed by a hash of the component.
-- **`lean:mailbox` and `lean:crypto/v1`** are additional guest ABIs that upstream Spin does not have. A mailbox guest receives the raw request header block, without Spin's `spin-*` headers.
+- **`lean:mailbox` and `lean:crypto/v1`** are additional guest ABIs that upstream Spin does not have. A mailbox guest receives the raw request header block, without Spin's `spin-*` headers. On every fast path a client header that uses one of those reserved names reaches the guest as `client-provided-<name>`, as on the standard server.
 
 ## Switches
 
