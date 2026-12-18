@@ -27,14 +27,20 @@ pub struct InstanceState {
     pub component_id: String,
     pub(crate) allowed_host_checker: AllowedHostChecker,
     pub blocked_networks: BlockedNetworks,
-    pub connections: spin_resource_table::Table<(
-        MultiplexedConnection,
-        String,
-        spin_factor_outbound_networking::ConnectionPermit,
-    )>,
+    pub connections: spin_resource_table::Table<OpenConnection>,
     pub connection_cache: RedisConnectionCache,
     pub semaphore: ConnectionSemaphore,
     pub otel: OtelFactorState,
+}
+
+/// A connection a guest has open.
+pub struct OpenConnection {
+    conn: MultiplexedConnection,
+    address: String,
+    /// Whether `conn` is the cached connection that every handle of this component to this
+    /// address shares, rather than one only this handle uses.
+    shared: bool,
+    _permit: spin_factor_outbound_networking::ConnectionPermit,
 }
 
 impl InstanceState {
@@ -56,7 +62,7 @@ impl InstanceState {
         .await
         .map_err(to_v2_error)?;
         self.connections
-            .push((conn, address, permit))
+            .push(OpenConnection::shared(conn, address, permit))
             .map(Resource::new_own)
             .map_err(|_| v2::Error::TooManyConnections)
     }
@@ -79,19 +85,41 @@ impl InstanceState {
             .await
             .map_err(|_| v3::Error::TooManyConnections)?;
         let conn = connection_cache
-            .get_or_connect(component_id, address, async {
-                let config = AsyncConnectionConfig::new()
-                    .set_dns_resolver(SpinDnsResolver(blocked_networks.clone()))
-                    .set_connection_timeout(Some(REDIS_CONNECTION_TIMEOUT))
-                    .set_response_timeout(Some(REDIS_CONNECTION_TIMEOUT));
-                redis::Client::open(address)
-                    .map_err(|_| v3::Error::InvalidAddress)?
-                    .get_multiplexed_async_connection_with_config(&config)
-                    .await
-                    .map_err(other_error_v3)
-            })
+            .get_or_connect(component_id, address, connect(blocked_networks, address))
             .await?;
         Ok((conn, permit))
+    }
+
+    /// The connection `command` should run on, its address, and whether other handles share it.
+    ///
+    /// A command that changes the state of its connection, or holds the connection until the
+    /// server answers, would do that to every request sharing the cached connection. The handle
+    /// is moved to a connection of its own first, and keeps it.
+    async fn connection_for(
+        &mut self,
+        rep: u32,
+        command: &str,
+    ) -> Result<(MultiplexedConnection, String, bool), v3::Error> {
+        let open = self.open_connection(rep)?;
+        let address = open.address.clone();
+        if !open.shared || !needs_own_connection(command) {
+            return Ok((open.conn.clone(), address, open.shared));
+        }
+        let own = connect(&self.blocked_networks, &address).await?;
+        let own = self.open_connection_mut(rep)?.make_own(own);
+        Ok((own, address, false))
+    }
+
+    fn open_connection(&self, rep: u32) -> Result<&OpenConnection, v3::Error> {
+        self.connections
+            .get(rep)
+            .ok_or_else(|| v3::Error::Other("could not find connection for resource".into()))
+    }
+
+    fn open_connection_mut(&mut self, rep: u32) -> Result<&mut OpenConnection, v3::Error> {
+        self.connections
+            .get_mut(rep)
+            .ok_or_else(|| v3::Error::Other("could not find connection for resource".into()))
     }
 
     fn get_conn_v2(
@@ -100,7 +128,7 @@ impl InstanceState {
     ) -> Result<(MultiplexedConnection, String), v2::Error> {
         self.connections
             .get(connection.rep())
-            .map(|(conn, addr, _permit)| (conn.clone(), addr.clone()))
+            .map(|open| (open.conn.clone(), open.address.clone()))
             .ok_or_else(|| v2::Error::Other("could not find connection for resource".into()))
     }
 
@@ -110,9 +138,50 @@ impl InstanceState {
     ) -> Result<(MultiplexedConnection, String), v3::Error> {
         self.connections
             .get(connection.rep())
-            .map(|(conn, addr, _permit)| (conn.clone(), addr.clone()))
+            .map(|open| (open.conn.clone(), open.address.clone()))
             .ok_or_else(|| v3::Error::Other("could not find connection for resource".into()))
     }
+}
+
+impl OpenConnection {
+    fn shared(
+        conn: MultiplexedConnection,
+        address: String,
+        permit: spin_factor_outbound_networking::ConnectionPermit,
+    ) -> Self {
+        Self {
+            conn,
+            address,
+            shared: true,
+            _permit: permit,
+        }
+    }
+
+    /// Gives this handle `own` to use from now on, unless it already has a connection of its
+    /// own. Returns the connection it ends up with.
+    fn make_own(&mut self, own: MultiplexedConnection) -> MultiplexedConnection {
+        if self.shared {
+            self.conn = own;
+            self.shared = false;
+        }
+        self.conn.clone()
+    }
+}
+
+/// Opens a connection to `address` that nothing else uses yet.
+async fn connect(
+    blocked_networks: &BlockedNetworks,
+    address: &str,
+) -> Result<MultiplexedConnection, v3::Error> {
+    let config = AsyncConnectionConfig::new()
+        .set_dns_resolver(SpinDnsResolver(blocked_networks.clone()))
+        .set_connection_timeout(Some(REDIS_CONNECTION_TIMEOUT))
+        .set_response_timeout(Some(REDIS_CONNECTION_TIMEOUT));
+    redis::Client::open(address)
+        .map_err(|_| v3::Error::InvalidAddress)?
+        .get_multiplexed_async_connection_with_config(&config)
+        .await
+        .map_err(other_error_v3)
 }
 
 mod operations {
@@ -275,9 +344,12 @@ impl crate::RedisFactorData {
     }
 }
 
-fn is_session_mutating_command(command: &str) -> bool {
+/// Whether `command` must not run on a connection that other requests share: it changes the
+/// state of the connection, or holds the connection until the server answers.
+fn needs_own_connection(command: &str) -> bool {
     matches!(
         command.trim().to_ascii_uppercase().as_str(),
+        // Connection state.
         "SELECT"
             | "AUTH"
             | "HELLO"
@@ -295,6 +367,19 @@ fn is_session_mutating_command(command: &str) -> bool {
             | "READONLY"
             | "READWRITE"
             | "QUIT"
+            // Can block on the server.
+            | "BLPOP"
+            | "BRPOP"
+            | "BRPOPLPUSH"
+            | "BLMOVE"
+            | "BLMPOP"
+            | "BZPOPMIN"
+            | "BZPOPMAX"
+            | "BZMPOP"
+            | "XREAD"
+            | "XREADGROUP"
+            | "WAIT"
+            | "WAITAOF"
     )
 }
 
@@ -350,7 +435,7 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         accessor.with(|mut access| {
             let host = access.get();
             host.connections
-                .push((conn, address, permit))
+                .push(OpenConnection::shared(conn, address, permit))
                 .map(Resource::new_own)
                 .map_err(|_| v3::Error::TooManyConnections)
         })
@@ -496,17 +581,32 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         command: String,
         arguments: Vec<v3::RedisParameter>,
     ) -> Result<Vec<v3::RedisResult>, v3::Error> {
+        let rep = connection.rep();
         let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
-        if is_session_mutating_command(&command) {
-            cache.invalidate(&comp_id, &addr);
+        let (shared, blocked_networks) = accessor.with(|mut access| {
+            let host = access.get();
+            let shared = host.open_connection(rep).map(|open| open.shared);
+            (shared, host.blocked_networks.clone())
+        });
+        let mut shared = shared?;
+        if shared && needs_own_connection(&command) {
+            // See `InstanceState::connection_for`.
+            let own = connect(&blocked_networks, &addr).await?;
+            conn = accessor.with(|mut access| {
+                access
+                    .get()
+                    .open_connection_mut(rep)
+                    .map(|o| o.make_own(own))
+            })?;
+            shared = false;
         }
-        evict_on_error(
-            operations::execute(&mut conn, command, arguments).await,
-            &comp_id,
-            &addr,
-            &cache,
-        )
-        .map(RedisResults::into_v3)
+        let res = operations::execute(&mut conn, command, arguments).await;
+        let res = if shared {
+            evict_on_error(res, &comp_id, &addr, &cache)
+        } else {
+            res
+        };
+        res.map(RedisResults::into_v3)
     }
 }
 
@@ -708,19 +808,16 @@ impl v2::HostConnection for crate::InstanceState {
 
         self.otel.reparent_tracing_span();
 
-        let (mut conn, addr) = self.get_conn_v2(connection)?;
-        if is_session_mutating_command(&command) {
-            self.connection_cache.invalidate(&self.component_id, &addr);
-        }
+        let (mut conn, addr, shared) = self.connection_for(connection.rep(), &command).await?;
 
         let arguments = arguments.into_iter().map(to_v3_param);
-        Ok(evict_on_error(
-            operations::execute(&mut conn, command, arguments).await,
-            &self.component_id,
-            &addr,
-            &self.connection_cache,
-        )?
-        .into_v2())
+        let res = operations::execute(&mut conn, command, arguments).await;
+        let res = if shared {
+            evict_on_error(res, &self.component_id, &addr, &self.connection_cache)
+        } else {
+            res
+        };
+        Ok(res?.into_v2())
     }
 
     async fn drop(&mut self, connection: Resource<v2::Connection>) -> anyhow::Result<()> {
@@ -944,5 +1041,24 @@ impl AsyncDNSResolver for SpinDnsResolver {
             }
             Ok(Box::new(addrs.into_iter()) as Box<dyn Iterator<Item = SocketAddr> + Send>)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_that_change_or_hold_a_connection_need_their_own() {
+        for command in [
+            "SELECT", "multi", " Watch ", "AUTH", "BLPOP", "xread", "WAIT",
+        ] {
+            assert!(needs_own_connection(command), "{command}");
+        }
+        for command in [
+            "GET", "SET", "INCR", "HGETALL", "LPOP", "XADD", "PUBLISH", "",
+        ] {
+            assert!(!needs_own_connection(command), "{command}");
+        }
     }
 }

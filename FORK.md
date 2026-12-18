@@ -19,7 +19,7 @@ git diff upstream/main...main --stat
 | Key-value | `crates/key-value-spin`, `crates/factor-key-value` | WAL mode and a pool of read-only connections. | Not switchable |
 | PostgreSQL | `crates/factor-outbound-pg` | Cached prepared statements. Session reset on reuse is unchanged from upstream unless `SPIN_OUTBOUND_PG_FAST_RECYCLING=1`. | Default is upstream behaviour |
 | MySQL | `crates/factor-outbound-mysql` | One `mysql_async` pool per connection string instead of one connection per open. | Not switchable |
-| Outbound Redis | `crates/factor-outbound-redis` | One multiplexed connection per component and address is cached and shared. | Not switchable |
+| Outbound Redis | `crates/factor-outbound-redis` | One multiplexed connection per component and address is cached and shared. A command that changes connection state or can block (`SELECT`, `MULTI`, `BLPOP`, …) moves its handle to a connection of its own. | Not switchable |
 | Outbound HTTP, variables | `crates/factor-outbound-http`, `crates/factor-outbound-networking`, `crates/factor-variables`, `crates/variables-env`, `crates/expressions` | Per-worker HTTP clients and fewer allocations on lookups. | n/a |
 | Redis trigger | `crates/trigger-redis` | WASIp3 instances are reused across messages, and messages are dispatched concurrently. | `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT=1`, `SPIN_REDIS_MAX_CONCURRENCY=1` |
 | Benchmarks | `benchmarks/` | Harnesses and native baselines. Not part of the workspace. | n/a |
@@ -46,7 +46,7 @@ Read this before relying on the fast paths. Each item is a deliberate trade for 
 - **No OpenTelemetry request spans or trace-context propagation** on the fast engine.
 - **Redis trigger ordering.** Messages on a channel are handled concurrently (default: four per core, clamped to 16–64), so handlers no longer run in publish order.
 - **SQLite and key-value files are converted to WAL** on first open, with `synchronous=NORMAL` and a 256 MiB memory map. Back up the `-wal` file together with the database.
-- **Shared outbound connections.** Outbound Redis commands from one component to one address share a connection; MySQL connections come from a pool.
+- **Shared outbound connections.** Outbound Redis commands from one component to one address share a connection, except on a handle that has run a command which changes connection state or can block; that handle gets its own. MySQL connections come from a pool.
 - **Compiled code is cached on disk** under `$XDG_CACHE_HOME` (or `~/.cache`) in `spin-fast-aot` and `spin-fast-http`, keyed by a hash of the component.
 - **`lean:mailbox` and `lean:crypto/v1`** are additional guest ABIs that upstream Spin does not have. A mailbox guest receives the raw request header block, without Spin's `spin-*` headers. On every fast path a client header that uses one of those reserved names reaches the guest as `client-provided-<name>`, as on the standard server.
 
