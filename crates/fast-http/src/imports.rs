@@ -17,6 +17,7 @@ use wasmtime::{Caller, Linker, Memory, Result, StoreLimits, TypedFunc};
 use crate::crypto;
 use crate::extract::strip_wasi_p2_version;
 use crate::guard::RunGuard;
+use crate::reserved;
 use crate::rng::{MAX_RANDOM_BYTES, WorkerRng};
 
 pub const INCOMING_REQUEST: u32 = 1;
@@ -34,22 +35,6 @@ const OUTGOING_REQ_BODY_STREAM: u32 = 13;
 const TABLE_BASE: u32 = 100;
 
 const ERROR_HTTP_REQUEST_DENIED: u8 = 15;
-
-/// Returns true for Spin-synthesized request headers that clients must not spoof.
-#[inline]
-pub(crate) fn is_spin_synthetic_header(name: &str) -> bool {
-    name.starts_with("spin-path-match-")
-        || matches!(
-            name,
-            "spin-full-url"
-                | "spin-path-info"
-                | "spin-matched-route"
-                | "spin-component-route"
-                | "spin-raw-component-route"
-                | "spin-base-path"
-                | "spin-client-addr"
-        )
-}
 
 type HeaderPairs = Vec<(String, Vec<u8>)>;
 type OutboundOutcome = std::result::Result<(u16, HeaderPairs, Bytes), u8>;
@@ -356,7 +341,12 @@ impl Host {
                     if name == "host" && host_val.is_none() {
                         host_val = Some(String::from_utf8_lossy(&val).into_owned());
                     }
-                    if name != "connection" && !is_spin_synthetic_header(&name) {
+                    if name != "connection" {
+                        let name = if reserved::is_reserved(name.as_bytes()) {
+                            format!("{}{name}", reserved::CLIENT_PROVIDED)
+                        } else {
+                            name
+                        };
                         self.parsed_req_headers.push((name, val));
                     }
                 }
@@ -2471,5 +2461,30 @@ mod tests {
         append_within(&mut body, b"678", 8).unwrap();
         assert!(append_within(&mut body, b"9", 8).is_err());
         assert_eq!(body, b"12345678");
+    }
+
+    #[test]
+    fn a_client_header_under_a_reserved_name_is_renamed() {
+        let mut host = Host::new(
+            StoreLimits::default(),
+            Vec::new(),
+            Arc::new(Vec::new()),
+            RunGuard::new(None),
+            1024,
+        );
+        host.reset_for_request(
+            b"GET",
+            b"/",
+            b"Host: a\r\nSpin-Client-Addr: 6.6.6.6\r\nX-Other: 1\r\n",
+            b"",
+            SpinRouteMeta::default(),
+        );
+
+        let headers = host.ensure_req_headers();
+        assert!(headers.contains(&(
+            "client-provided-spin-client-addr".to_owned(),
+            b"6.6.6.6".to_vec()
+        )));
+        assert!(!headers.iter().any(|(name, _)| name == "spin-client-addr"));
     }
 }

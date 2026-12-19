@@ -33,9 +33,10 @@ use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use crate::guard::{self, RunGuard};
-use crate::imports::{SpinRouteMeta, is_spin_synthetic_header};
+use crate::imports::SpinRouteMeta;
 use crate::mailbox::{push_status_line, push_u64_decimal};
 use crate::pool::{ComponentPoolConfig, RequestSlice};
+use crate::reserved;
 
 /// Optional Spin factor app states available on the fast WASIp3 path.
 #[derive(Clone, Default)]
@@ -1081,6 +1082,51 @@ fn static_or_parse_header_value(s: &str) -> Option<HeaderValue> {
     }
 }
 
+/// Appends the headers of a raw HTTP/1.1 header block (`name: value\r\n...`) to `headers`, and
+/// returns the authority of its first `Host` header.
+///
+/// A header the client sent under a name Spin reserves is kept as `client-provided-<name>`.
+fn append_client_headers(mut rest: &[u8], headers: &mut HeaderMap) -> Option<Authority> {
+    let mut authority = None;
+    while !rest.is_empty() {
+        let line_end = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+        let line = if line_end > 0 && rest[line_end - 1] == b'\r' {
+            &rest[..line_end - 1]
+        } else {
+            &rest[..line_end]
+        };
+        rest = if line_end < rest.len() {
+            &rest[line_end + 1..]
+        } else {
+            &[]
+        };
+        let Some(colon) = memchr::memchr(b':', line) else {
+            continue;
+        };
+        let value = line[colon + 1..].trim_ascii();
+        let (Ok(name), Ok(header_value)) = (
+            fast_header_name(&line[..colon]),
+            HeaderValue::from_bytes(value),
+        ) else {
+            continue;
+        };
+        let name = if reserved::is_reserved(name.as_str().as_bytes()) {
+            let renamed = format!("{}{}", reserved::CLIENT_PROVIDED, name.as_str());
+            match HeaderName::from_bytes(renamed.as_bytes()) {
+                Ok(renamed) => renamed,
+                Err(_) => continue,
+            }
+        } else {
+            name
+        };
+        if name == http::header::HOST && authority.is_none() {
+            authority = Authority::try_from(value).ok();
+        }
+        headers.append(name, header_value);
+    }
+    authority
+}
+
 pub async fn execute_wasip3(
     compiled: &WasiP3Compiled,
     inst: &mut P3Instance,
@@ -1121,39 +1167,7 @@ pub async fn execute_wasip3(
         };
         (h, addr_hv)
     };
-    let mut authority: Option<Authority> = None;
-
-    // Parse raw HTTP/1.1 header block (`name: value\r\n...`) with SIMD memchr.
-    let mut rest = req.raw_headers;
-    while !rest.is_empty() {
-        let line_end = match memchr::memchr(b'\n', rest) {
-            Some(lf) => lf,
-            None => rest.len(),
-        };
-        let line = if line_end > 0 && rest[line_end - 1] == b'\r' {
-            &rest[..line_end - 1]
-        } else {
-            &rest[..line_end]
-        };
-        rest = if line_end < rest.len() {
-            &rest[line_end + 1..]
-        } else {
-            &[]
-        };
-        if let Some(colon) = memchr::memchr(b':', line) {
-            let name = &line[..colon];
-            let value = line[colon + 1..].trim_ascii();
-            if let (Ok(hn), Ok(hv)) = (fast_header_name(name), HeaderValue::from_bytes(value)) {
-                if is_spin_synthetic_header(hn.as_str()) {
-                    continue;
-                }
-                if hn == http::header::HOST && authority.is_none() {
-                    authority = Authority::try_from(value).ok();
-                }
-                headers.append(hn, hv);
-            }
-        }
-    }
+    let authority = append_client_headers(req.raw_headers, &mut headers);
 
     // Standard Spin synthetic headers (zero-alloc static fast paths for common routes).
     let scheme_str = if is_tls { "https" } else { "http" };
@@ -1341,4 +1355,23 @@ fn write_p3_error(out: &mut Vec<u8>, status: u16, msg: &[u8]) {
     push_u64_decimal(out, msg.len() as u64);
     out.extend_from_slice(b"\r\n\r\n");
     out.extend_from_slice(msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_header_under_a_reserved_name_is_renamed() {
+        let mut headers = HeaderMap::new();
+        let authority = append_client_headers(
+            b"Host: example.com\r\nSpin-Client-Addr: 6.6.6.6\r\nX-Other: 1\r\n",
+            &mut headers,
+        );
+
+        assert_eq!(authority.unwrap().as_str(), "example.com");
+        assert_eq!(headers["client-provided-spin-client-addr"], "6.6.6.6");
+        assert!(!headers.contains_key("spin-client-addr"));
+        assert_eq!(headers["x-other"], "1");
+    }
 }
